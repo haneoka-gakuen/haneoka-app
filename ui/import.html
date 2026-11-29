@@ -11,7 +11,7 @@
     <div id="bar"></div>
     <main class="page" id="page"></main>
     <script type="module">
-      import { call, setup, t, icon, escape, bar, snackbar, RELEASES, date, info, returnToSavePage, site, locale } from "./app.js";
+      import { call, setup, t, icon, escape, bar, snackbar, RELEASES, date, info, returnToSavePage, site, locale, joinNatural, list as nameList } from "./app.js";
 
       import { historyHelpButton, installHistoryHelp, showReadingFailure } from "./history-help.js";
 
@@ -24,7 +24,7 @@
       const back = updating ? `save.html?key=${encodeURIComponent(updating)}` : list;
       const updatingName = updating
         ? await call("saveDetail", { key: updating })
-            .then(({ account }) => `${account.name || account.profileId} / ${account.profileId}`)
+            .then(({ account }) => joinNatural([account.name || account.profileId, `ID ${account.profileId}`]))
             .catch(() => "")
         : "";
       document.title = t("importTitle");
@@ -90,7 +90,7 @@
                       device.state !== "device"
                         ? t("deviceUnauthorized")
                         : device.releases.length
-                          ? device.releases.map((id) => t(RELEASES.find((r) => r.id === id)?.name ?? "release")).join(" / ")
+                          ? nameList(device.releases.map((id) => t(RELEASES.find((r) => r.id === id)?.name ?? "release")))
                           : t("gameNotInstalled"),
                     )}</span></span>
                     <span class="row__trail">${icon("chevron_right")}</span></button></li>`,
@@ -126,7 +126,7 @@
                     (backup, index) => `<li><button class="row" type="button" data-backup="${index}" ${busy ? "disabled" : ""}>
                     <span class="row__lead">${icon(backup.encrypted ? "lock" : "phone_iphone")}</span>
                     <span class="row__text"><span class="row__title">${escape(backup.deviceName ?? backup.productType ?? backup.path)}</span>
-                    <span class="row__supporting">${escape([backup.productType, backup.date == null ? "" : date(backup.date, true), backup.encrypted ? t("encrypted") : ""].filter(Boolean).join(" / "))}</span></span>
+                    <span class="row__supporting">${escape(joinNatural([backup.productType, backup.date == null ? "" : date(backup.date, true), backup.encrypted ? t("encrypted") : ""]))}</span></span>
                     <span class="row__trail">${icon("chevron_right")}</span></button></li>`,
                   )
                   .join("")}</ul>`

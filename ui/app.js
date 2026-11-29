@@ -24,6 +24,12 @@ export const t = (key, params = {}) => {
   return text.replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? ""));
 };
 
+/** The mark between two unlike parts of one line, as on haneoka.org: 「，」 in Chinese, 「、」 in Japanese, a comma elsewhere. */
+export const separator = () => (locale.startsWith("zh") ? "，" : locale.startsWith("ja") ? "、" : ", ");
+export const joinNatural = (parts) => parts.filter(Boolean).join(separator());
+/** Names joined as the website joins them: 「A、B和C」, "A, B, and C". */
+export const list = (names) => new Intl.ListFormat(locale, { style: "long", type: "conjunction" }).format(names.filter(Boolean));
+
 export const number = (value) => (value == null ? "—" : new Intl.NumberFormat(locale).format(value));
 export const date = (value, time = false) =>
   value == null

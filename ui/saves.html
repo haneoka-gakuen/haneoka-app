@@ -11,7 +11,7 @@
     <div id="bar"></div>
     <main class="page" id="page"></main>
     <script type="module">
-      import { call, setup, t, icon, escape, bar, date, emblem, openSite, sunny } from "./app.js";
+      import { call, setup, t, icon, escape, bar, date, emblem, openSite, sunny, joinNatural } from "./app.js";
 
       import { historyHelpButton, installHistoryHelp } from "./history-help.js";
 
@@ -49,7 +49,7 @@
               <span class="account-card__rank">${sunny}<strong>${escape(save.rank ?? "—")}</strong></span>
               <span class="grow">
                 <span class="account-card__name"><span>${escape(save.name || save.profileId)}</span><img src="${emblem(save.release, save.server)}" alt="" width="18" height="18" /></span>
-                <span class="account-card__meta">${escape([save.region, `ID ${save.profileId}`].filter(Boolean).join(" / "))}</span>
+                <span class="account-card__meta">${escape(joinNatural([save.region, `ID ${save.profileId}`]))}</span>
                 ${save.savedAt == null ? "" : `<span class="account-card__meta">${escape(t("savedOn", { time: date(save.savedAt, true) }))}</span>`}
               </span>
               ${icon("chevron_right")}

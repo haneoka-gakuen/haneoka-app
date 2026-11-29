@@ -12,7 +12,7 @@
     <main class="page" id="page"><div class="progress"></div></main>
     <dialog id="dialog"></dialog>
     <script type="module">
-      import { call, setup, t, icon, escape, bar, number, date, snackbar, emblem, site, openSite, locale, sunny, returnToSavePage } from "./app.js";
+      import { call, setup, t, icon, escape, bar, number, date, snackbar, emblem, site, openSite, locale, sunny, returnToSavePage, list as nameList } from "./app.js";
 
       import { historyHelpButton, installHistoryHelp, showReadingFailure } from "./history-help.js";
       import { saveDetailPanels, saveTabs } from "./save-detail-tabs.js";
@@ -200,7 +200,7 @@
           <span class="tile__subtitle">${people
             .slice(0, 3)
             .map((c) => sprite(catalog?.asset(c.faceImage ?? c.thumbnailImage), "tile__face"))
-            .join("")}<span>${escape(people.map((c) => text(c.characterName)).join(" / "))}</span></span>
+            .join("")}<span>${escape(nameList(people.map((c) => text(c.characterName))))}</span></span>
         </a>`;
       };
 
@@ -216,7 +216,7 @@
         if (!list.length) return "";
         const open = expanded.has(field);
         return `<section class="save-section">
-          <h2 class="section-title"><span class="section-badge">${icon(glyph)}</span><span class="grow">${escape(title)} / ${number(list.length)}</span>
+          <h2 class="section-title"><span class="section-badge">${icon(glyph)}</span><span class="grow">${escape(title)} <small class="section-title__count">${number(list.length)}</small></span>
           <button class="button button--text" type="button" data-expand="${field}">${escape(open ? t("cancel") : t("viewAll"))}</button></h2>
           <div class="rail ${member ? "" : "rail--wide"} ${open ? "rail--wrap" : ""}">${(open ? list : list.slice(0, 30)).map((row) => card(row, member)).join("")}</div>
         </section>`;

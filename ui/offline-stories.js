@@ -1,4 +1,4 @@
-import { bar, call, escape, icon, locale, openSite, setup, snackbar, t } from "./app.js";
+import { bar, call, escape, icon, joinNatural, locale, openSite, setup, snackbar, t } from "./app.js";
 
 const query = new URLSearchParams(location.search);
 const regions = ["jp", "en", "tw", "cn", "kr"];
@@ -12,8 +12,8 @@ const labelsBySource = {
 const sourceLabel = (server) => {
   const [source, region] = server.split(".");
   const name = t(labelsBySource[source]);
-  if (source === "jp" || source === "intl") return `Our Notes / ${name}`;
-  return name + (region ? ` / ${region.toUpperCase()}` : "");
+  if (source === "jp" || source === "intl") return joinNatural(["Our Notes", name]);
+  return joinNatural([name, region?.toUpperCase()]);
 };
 const [requestedSource, requestedRegion] = (query.get("server") || "").split(".");
 const initialSource = Object.hasOwn(labelsBySource, requestedSource) ? requestedSource : "intl";
@@ -85,7 +85,7 @@ function paintStorage() {
     <span class="section-badge">${icon("sd_card")}</span>
     <div class="grow"><h2 class="row__supporting">${escape(t("offlineStorage"))}</h2>
     <strong class="story-storage__size">${escape(size(state.bytes))}</strong></div>
-    <div class="story-player">${player ? `<span class="row__supporting">${escape(t("offlinePlayer"))} ${escape(player.version)}${state.pendingPlayer ? ` · ${escape(t("offlinePlayerPending"))}` : ""}</span>` : ""}
+    <div class="story-player">${player ? `<span class="row__supporting">${escape(joinNatural([`${t("offlinePlayer")} ${player.version}`, state.pendingPlayer ? t("offlinePlayerPending") : ""]))}</span>` : ""}
     ${button("offlineCheckPlayer", "update-player", busy ? "disabled" : "", "text", "refresh")}</div>
     </div>`;
 }
@@ -139,7 +139,7 @@ function libraryGroup(group, expanded) {
   return `<div class="story-group">${managing ? check(key, title, rows.every((row) => selection.has(row.key)), true) : ""}
     <details class="fold story-chapter" data-key="${escape(key)}" ${open ? "open" : ""}>
     <summary>${thumb(artwork)}<span class="row__text"><strong class="row__title">${escape(title)}</strong>
-      <span class="row__supporting">${escape(sourceLabel(rows[0].server))} · ${escape(t("offlineEpisodes", { count: rows.length }))}</span></span>
+      <span class="row__supporting">${escape(joinNatural([sourceLabel(rows[0].server), t("offlineEpisodes", { count: rows.length })]))}</span></span>
       <span class="story-disclosure">${icon("expand_more")}</span></summary>
     <ul class="list fold__body">${items}</ul></details></div>`;
 }
@@ -194,7 +194,7 @@ function paintQueue() {
   const queueRow = (entry) => {
     const actions = `data-server="${escape(entry.server)}" data-chapter="${escape(entry.chapter)}" ${entry.episode ? `data-episode="${escape(entry.episode)}"` : ""}`;
     return `<li class="story-queue-item"><span class="row__text"><strong class="row__title">${escape(name(entry.title) || entry.chapter)}</strong>
-        <span class="row__supporting">${escape(sourceLabel(entry.server))} · ${escape(t(statuses[entry.state] || "offlineQueued"))}</span></span>
+        <span class="row__supporting">${escape(joinNatural([sourceLabel(entry.server), t(statuses[entry.state] || "offlineQueued")]))}</span></span>
         ${entry.state === "failed" ? button("retry", "queue-retry", actions, "text") : ""}
         ${entry.state !== "downloading" && entry.state !== "active" ? `<button class="icon-button" data-action="queue-remove" ${actions} aria-label="${escape(t("remove"))}">${icon("delete")}</button>` : ""}</li>`;
   };
@@ -245,10 +245,10 @@ function paintCatalog() {
     return `<li class="row story-catalog-row" ${chapter.id === selected ? 'id="requested-chapter"' : ""}>
       <span class="row__text">
         <strong class="row__title">${escape(name(chapter.title) || chapter.id)}</strong>
-        ${chapter.group || chapter.bytes ? `<span class="muted">${escape([name(chapter.group), chapter.bytes ? size(chapter.bytes) : ""].filter(Boolean).join(" · "))}</span>` : ""}
+        ${chapter.group || chapter.bytes ? `<span class="muted">${escape(joinNatural([name(chapter.group), chapter.bytes ? size(chapter.bytes) : ""]))}</span>` : ""}
       </span>
       <button class="icon-button icon-button--tonal" type="button" data-action="download" ${action}
-        aria-label="${escape(t(status))} · ${escape(name(chapter.title) || chapter.id)}"
+        aria-label="${escape(joinNatural([t(status), name(chapter.title) || chapter.id]))}"
         title="${escape(t(status))}">${icon(cached ? "check" : queued ? "history" : "download")}</button>
     </li>`;
   }).join("")}</ul>` : chapters ? `<p class="story-empty muted">${escape(t("offlineNoMatches"))}</p>` : "";
@@ -344,7 +344,7 @@ document.querySelector("main").addEventListener("click", async (event) => {
       if (!rows.length) return;
       if (action === "batch-delete") {
         document.getElementById("delete-chapter").innerHTML = rows.map((row) =>
-          `<li>${escape(name(row.package.title) || row.package.id)} · ${escape(sourceLabel(row.server))}</li>`).join("");
+          `<li>${escape(joinNatural([name(row.package.title) || row.package.id, sourceLabel(row.server)]))}</li>`).join("");
         dialog.returnValue = "cancel";
         dialog.showModal();
         await new Promise((resolve) => dialog.addEventListener("close", resolve, { once: true }));
