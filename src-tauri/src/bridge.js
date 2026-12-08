@@ -12,12 +12,15 @@
 
   // The page's own markup arrived: the site works.
   const ready = () => {
-    const locale = document.documentElement.dataset.locale;
-    if (locale) invoke("ready", { locale }).catch(() => {});
+    const { locale, interfaceLocale } = document.documentElement.dataset;
+    if (!locale) return;
+    const pathLocale = location.pathname.match(/^\/(?:jp\/|intl\/)?([a-z]{2}(?:-[A-Z]{2})?)(?:\/|$)/)?.[1];
+    invoke("ready", { locale: interfaceLocale || pathLocale || locale }).catch(() => {});
   };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", ready, { once: true });
   else ready();
   addEventListener("pageshow", (event) => { if (event.persisted) ready(); });
+  document.addEventListener("astro:page-load", ready);
 
   // The app's own pages: a save's page and save reading, bundled with the app.
   const localBase = "__LOCAL__";

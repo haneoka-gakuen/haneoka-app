@@ -23,13 +23,129 @@ struct Text {
 }
 
 fn text(locale: &str) -> Text {
-    match locale {
-        "ja" => Text { title: "アップデート", ready: "haneoka {version} をインストールできます", available: "haneoka {version} が公開されています", update: "アップデート", download: "ダウンロード", later: "後で" },
-        "ko" => Text { title: "업데이트", ready: "haneoka {version}을(를) 설치할 수 있습니다", available: "haneoka {version}이(가) 출시되었습니다", update: "업데이트", download: "다운로드", later: "나중에" },
-        "zh-CN" => Text { title: "更新", ready: "haneoka {version} 可以安装", available: "haneoka {version} 已发布", update: "更新", download: "下载", later: "稍后" },
-        "zh-TW" => Text { title: "更新", ready: "haneoka {version} 可以安裝", available: "haneoka {version} 已發布", update: "更新", download: "下載", later: "稍後" },
-        _ => Text { title: "Update", ready: "haneoka {version} is ready to install", available: "haneoka {version} is available", update: "Update", download: "Download", later: "Later" },
-    }
+    let [title, ready, available, update, download, later] = match locale {
+        "de" => [
+            "Update",
+            "haneoka {version} kann installiert werden",
+            "haneoka {version} ist verfügbar",
+            "Aktualisieren",
+            "Herunterladen",
+            "Später",
+        ],
+        "es" => [
+            "Actualización",
+            "haneoka {version} ya se puede instalar",
+            "haneoka {version} está disponible",
+            "Actualizar",
+            "Descargar",
+            "Más tarde",
+        ],
+        "fr" => [
+            "Mise à jour",
+            "haneoka {version} peut être installé",
+            "haneoka {version} est disponible",
+            "Mettre à jour",
+            "Télécharger",
+            "Plus tard",
+        ],
+        "id" => [
+            "Pembaruan",
+            "haneoka {version} siap diinstal",
+            "haneoka {version} tersedia",
+            "Perbarui",
+            "Unduh",
+            "Nanti",
+        ],
+        "it" => [
+            "Aggiornamento",
+            "haneoka {version} è pronto per l’installazione",
+            "haneoka {version} è disponibile",
+            "Aggiorna",
+            "Scarica",
+            "Più tardi",
+        ],
+        "pl" => [
+            "Aktualizacja",
+            "Można zainstalować haneoka {version}",
+            "Dostępna jest wersja haneoka {version}",
+            "Aktualizuj",
+            "Pobierz",
+            "Później",
+        ],
+        "pt" => [
+            "Atualização",
+            "haneoka {version} está pronto para instalar",
+            "haneoka {version} está disponível",
+            "Atualizar",
+            "Baixar",
+            "Mais tarde",
+        ],
+        "ru" => [
+            "Обновление",
+            "haneoka {version} готова к установке",
+            "Доступна версия haneoka {version}",
+            "Обновить",
+            "Скачать",
+            "Позже",
+        ],
+        "th" => [
+            "อัปเดต",
+            "haneoka {version} พร้อมติดตั้ง",
+            "haneoka {version} พร้อมให้ดาวน์โหลด",
+            "อัปเดต",
+            "ดาวน์โหลด",
+            "ภายหลัง",
+        ],
+        "vi" => [
+            "Cập nhật",
+            "haneoka {version} đã sẵn sàng để cài đặt",
+            "Đã có haneoka {version}",
+            "Cập nhật",
+            "Tải xuống",
+            "Để sau",
+        ],
+        "ja" => [
+            "アップデート",
+            "haneoka {version} をインストールできます",
+            "haneoka {version} が公開されています",
+            "アップデート",
+            "ダウンロード",
+            "後で",
+        ],
+        "ko" => [
+            "업데이트",
+            "haneoka {version}을(를) 설치할 수 있습니다",
+            "haneoka {version}이(가) 출시되었습니다",
+            "업데이트",
+            "다운로드",
+            "나중에",
+        ],
+        "zh-CN" => [
+            "更新",
+            "haneoka {version} 可以安装",
+            "haneoka {version} 已发布",
+            "更新",
+            "下载",
+            "稍后",
+        ],
+        "zh-TW" => [
+            "更新",
+            "haneoka {version} 可以安裝",
+            "haneoka {version} 已發布",
+            "更新",
+            "下載",
+            "稍後",
+        ],
+        _ => [
+            "Update",
+            "haneoka {version} is ready to install",
+            "haneoka {version} is available",
+            "Update",
+            "Download",
+            "Later",
+        ],
+    };
+    Text { title, ready, available, update, download, later }
 }
 
 fn ask(app: &AppHandle, title: &str, message: String, ok: &str, cancel: &str) -> bool {
@@ -166,7 +282,7 @@ async fn notify(app: &AppHandle, origin: &str, locale: &str) -> &'static str {
 }
 
 fn download_page(origin: &str, locale: &str) -> String {
-    let locale = if ["en", "ja", "ko", "zh-CN", "zh-TW"].contains(&locale) { locale } else { "en" };
+    let locale = crate::ui_locale(locale);
     format!("{origin}/{locale}/download/")
 }
 

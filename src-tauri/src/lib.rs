@@ -143,11 +143,23 @@ struct LaunchInfo {
     path: String,
 }
 
+const CATALOG_LOCALES: [&str; 5] = ["ja", "en", "zh-TW", "zh-CN", "ko"];
+const EXTRA_UI_LOCALES: [&str; 10] = ["de", "es", "fr", "id", "it", "pl", "pt", "ru", "th", "vi"];
+
+fn is_ui_locale(locale: &str) -> bool {
+    CATALOG_LOCALES.contains(&locale) || EXTRA_UI_LOCALES.contains(&locale)
+}
+
+fn ui_locale(locale: &str) -> &str {
+    if is_ui_locale(locale) { locale } else { "en" }
+}
+
+fn catalog_locale(locale: &str) -> &str {
+    if CATALOG_LOCALES.contains(&locale) { locale } else { "en" }
+}
+
 fn default_path(locale: &str) -> String {
-    let locale = match locale {
-        "ja" | "ko" | "zh-CN" | "zh-TW" | "en" => locale,
-        _ => "en",
-    };
+    let locale = ui_locale(locale);
     format!("/{}/{locale}/", if locale == "ja" { "jp" } else { "intl" })
 }
 
@@ -169,7 +181,10 @@ fn launch_info(state: tauri::State<'_, AppState>, locale: String, path: Option<S
 /// they made it; the first site that works is kept until they choose.
 pub fn site_ready(app: &AppHandle, origin: &str, locale: &str) {
     let state = app.state::<AppState>();
-    state.set_preference("locale", serde_json::json!(locale));
+    let locale = ui_locale(locale);
+    if state.preference("locale").as_str() != Some(locale) {
+        state.set_preference("locale", serde_json::json!(locale));
+    }
     if !state.watch.ready() {
         return;
     }
@@ -222,9 +237,10 @@ fn open_link(app: &AppHandle, url: &url::Url) {
 
 /// `/en/…` placeholders take the reader's current locale.
 fn localized(page: &tauri::Url, path: &str) -> String {
-    let locale = page.path_segments().into_iter().flatten()
-        .find(|s| ["en", "ja", "ko", "zh-CN", "zh-TW"].contains(s))
-        .unwrap_or("en");
+    let mut segments = page.path_segments().into_iter().flatten();
+    let prefix = segments.next();
+    let locale = if matches!(prefix, Some("jp" | "intl")) { segments.next() } else { prefix };
+    let locale = ui_locale(locale.unwrap_or("en"));
     path.replacen("/en/", &format!("/{locale}/"), 1)
 }
 

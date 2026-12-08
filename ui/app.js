@@ -1,26 +1,30 @@
 // Shared by the app's own pages: the bridge, language, the site's colours,
 // icons, snackbars and links into the website.
 import strings from "./strings.js";
+import extendedStrings from "./strings-extended.js";
+
+const catalogs = { ...strings, ...extendedStrings };
 
 export const call = (method, args = {}) => window.__TAURI_INTERNALS__
   ? window.__TAURI_INTERNALS__.invoke("bridge", { method, args })
   : Promise.reject(new Error("app_unavailable"));
 
-const LOCALES = ["en", "ja", "ko", "zh-CN", "zh-TW"];
+export const contentLocale = (language) => Object.hasOwn(strings, language) ? language : "en";
 const fromTag = (tag) => {
-  const value = (tag || "en").toLowerCase();
-  if (value.startsWith("ja")) return "ja";
-  if (value.startsWith("ko")) return "ko";
-  if (/^zh-(tw|hk|mo|hant)/.test(value)) return "zh-TW";
-  if (value.startsWith("zh")) return "zh-CN";
-  return "en";
+  const [language, ...subtags] = (tag || "en").toLowerCase().replaceAll("_", "-").split("-");
+  if (language === "zh") {
+    if (subtags.includes("hant")) return "zh-TW";
+    if (subtags.includes("hans")) return "zh-CN";
+    return subtags.some((subtag) => ["tw", "hk", "mo"].includes(subtag)) ? "zh-TW" : "zh-CN";
+  }
+  return Object.hasOwn(catalogs, language) ? language : null;
 };
 
 export let info = { origins: ["https://haneoka.org", "https://haneoka.com"], chosen: null, locale: null, theme: null };
-export let locale = fromTag(navigator.language);
+export let locale = (navigator.languages ?? [navigator.language]).map(fromTag).find(Boolean) || "en";
 
 export const t = (key, params = {}) => {
-  const text = strings[locale]?.[key] ?? strings.en[key] ?? key;
+  const text = catalogs[locale]?.[key] ?? strings.en[key] ?? key;
   return text.replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? ""));
 };
 
@@ -111,7 +115,7 @@ export async function setup() {
   try {
     info = { ...info, ...(await call("appInfo")) };
   } catch {}
-  if (info.locale && LOCALES.includes(info.locale)) locale = info.locale;
+  if (Object.hasOwn(catalogs, info.locale)) locale = info.locale;
   document.documentElement.lang = locale;
   applyTheme();
 }

@@ -12,7 +12,7 @@
     <main class="page" id="page"><div class="progress"></div></main>
     <dialog id="dialog"></dialog>
     <script type="module">
-      import { call, setup, t, icon, escape, bar, number, date, snackbar, emblem, site, openSite, locale, sunny, returnToSavePage, list as nameList } from "./app.js";
+      import { call, setup, t, icon, escape, bar, number, date, snackbar, emblem, site, openSite, locale, sunny, returnToSavePage, list as nameList, contentLocale } from "./app.js";
 
       import { historyHelpButton, installHistoryHelp, showReadingFailure } from "./history-help.js";
       import { saveDetailPanels, saveTabs } from "./save-detail-tabs.js";
@@ -55,7 +55,7 @@
       const text = (value) => {
         if (typeof value === "string") return value;
         if (!Array.isArray(value)) return "";
-        for (const code of FALLBACK[locale]) {
+        for (const code of FALLBACK[contentLocale(locale)]) {
           const entry = value[TEXT.indexOf(code)];
           if (typeof entry === "string" && entry.trim()) return entry;
         }

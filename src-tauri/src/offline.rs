@@ -1213,10 +1213,7 @@ impl Offline {
         if method == "offlinePlay" {
             let id = args["chapter"].as_str().ok_or("story_chapter")?;
             let episode = args["episode"].as_str().ok_or("story_episode")?;
-            let locale = args["locale"]
-                .as_str()
-                .filter(|locale| ["en", "ja", "ko", "zh-CN", "zh-TW"].contains(locale))
-                .unwrap_or("en");
+            let locale = crate::catalog_locale(args["locale"].as_str().unwrap_or("en"));
             self.open(window, server, id, episode, locale)?;
             return Ok(Value::Null);
         }

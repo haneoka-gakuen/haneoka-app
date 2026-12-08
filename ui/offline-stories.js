@@ -1,4 +1,4 @@
-import { bar, call, escape, icon, joinNatural, locale, openSite, setup, snackbar, t } from "./app.js";
+import { bar, call, contentLocale, escape, icon, joinNatural, locale, openSite, setup, snackbar, t } from "./app.js";
 
 const query = new URLSearchParams(location.search);
 const regions = ["jp", "en", "tw", "cn", "kr"];
@@ -20,7 +20,7 @@ const initialSource = Object.hasOwn(labelsBySource, requestedSource) ? requested
 let selected = query.get("chapter") || "";
 const openEpisode = query.get("episode") || "";
 const labels = ["ja", "en", "zh-TW", "zh-CN", "ko"];
-const name = (value) => typeof value === "string" ? value : value?.[labels.indexOf(locale)] || value?.find?.(Boolean) || "";
+const name = (value) => typeof value === "string" ? value : value?.[labels.indexOf(contentLocale(locale))] || value?.find?.(Boolean) || "";
 const size = (bytes) => {
   const [unit, divisor] = bytes >= 1e9 ? ["gigabyte", 1e9] : bytes >= 1e6 ? ["megabyte", 1e6]
     : bytes >= 1e3 ? ["kilobyte", 1e3] : ["byte", 1];
@@ -50,7 +50,7 @@ document.getElementById("delete-cancel").textContent = t("cancel");
 document.getElementById("delete-confirm").textContent = t("remove");
 const catalogActions = document.getElementById("catalog-actions");
 let catalogSource = initialSource;
-const defaultRegion = ({ en: "en", "zh-TW": "tw", "zh-CN": "cn", ko: "kr" })[locale] || "jp";
+const defaultRegion = ({ ja: "jp", en: "en", "zh-TW": "tw", "zh-CN": "cn", ko: "kr" })[contentLocale(locale)];
 let catalogRegion = regions.includes(requestedRegion) ? requestedRegion : defaultRegion;
 let catalogSection = providerSections[catalogSource]?.includes(selected.split(".")[0]) ? selected.split(".")[0] : "event";
 const catalogServer = () => providerSections[catalogSource] ? `${catalogSource}.${catalogRegion}` : catalogSource;
