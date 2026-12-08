@@ -1,0 +1,395 @@
+name: Build App packages
+
+on:
+  workflow_call:
+    inputs:
+      source_commit:
+        type: string
+        required: true
+      source_tag:
+        type: string
+        default: ''
+      platform:
+        type: string
+        default: all
+      android_build:
+        type: number
+        default: 0
+      signing_environment:
+        type: string
+        default: app-signing
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      android: ${{ steps.version.outputs.android }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: haneoka-gakuen/haneoka-app
+          ref: ${{ inputs.source_commit }}
+          persist-credentials: false
+      - id: version
+        env:
+          APP_TAG: ${{ inputs.source_tag }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          ANDROID_BUILD: ${{ inputs.android_build }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_COMMIT" =~ ^[a-f0-9]{40}$ && "$(git rev-parse HEAD)" == "$SOURCE_COMMIT" ]]
+          version=$(jq -er '.version' src-tauri/tauri.conf.json)
+          build=$((20000 + GITHUB_RUN_NUMBER))
+          if [[ -n "$APP_TAG" ]]; then
+            [[ "$APP_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+.-][A-Za-z0-9.-]+)?$ ]]
+            if [[ "$GITHUB_REPOSITORY" != haneoka-gakuen/haneoka-app ]]; then
+              [[ "$APP_TAG" == "v$version" ]]
+              read -r tagged_commit _ < <(git ls-remote origin "refs/tags/$APP_TAG^{}" "refs/tags/$APP_TAG" | tail -1)
+              [[ "$tagged_commit" == "$SOURCE_COMMIT" ]]
+            fi
+            version=${APP_TAG#v}
+            if [[ "$ANDROID_BUILD" -gt 0 ]]; then
+              build=$ANDROID_BUILD
+            fi
+            previous=$(gh release view --repo haneoka-gakuen/haneoka-app --json tagName --jq .tagName)
+            if [[ "$previous" != "$APP_TAG" ]]; then
+              previous_build=$(gh release download "$previous" --repo haneoka-gakuen/haneoka-app --pattern release-version.json --output - | jq -er '.buildNumber | numbers')
+              if [[ "$ANDROID_BUILD" -gt 0 ]]; then
+                [[ "$build" -gt "$previous_build" ]]
+              elif [[ "$build" -le "$previous_build" ]]; then
+                build=$((previous_build + 1))
+              fi
+            fi
+          fi
+          printf 'version=%s\nandroid=%s\n' "$version" "$build" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    needs: version
+    if: inputs.platform == 'all' || inputs.platform == 'linux' || inputs.platform == 'windows' || inputs.platform == 'macos'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            runner: ubuntu-22.04
+            platform: linux
+            adb: linux
+            arch: x64
+            updater: linux-x86_64
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            platform: linux
+            adb: linux
+            arch: arm64
+            updater: linux-aarch64
+          - name: windows-x64
+            runner: windows-latest
+            platform: windows
+            adb: windows
+            arch: x64
+            updater: windows-x86_64
+          - name: macos-arm64
+            runner: macos-latest
+            platform: macos
+            adb: darwin
+            arch: arm64
+            target: aarch64-apple-darwin
+            updater: darwin-aarch64
+          - name: macos-x64
+            runner: macos-latest
+            platform: macos
+            adb: darwin
+            arch: x64
+            target: x86_64-apple-darwin
+            updater: darwin-x86_64
+    runs-on: ${{ matrix.runner }}
+    environment: ${{ inputs.signing_environment }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: haneoka-gakuen/haneoka-app
+          ref: ${{ inputs.source_commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target || '' }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev gstreamer1.0-plugins-good patchelf rpm xdg-utils
+      - name: Bundle ADB
+        shell: bash
+        run: |
+          if [[ "${{ matrix.platform }}" == linux && "${{ matrix.arch }}" == arm64 ]]; then sudo apt-get install -y adb; fi
+          python3 scripts/bundle_adb.py --platform ${{ matrix.adb }} --arch ${{ matrix.arch }} --dest src-tauri/tools/adb
+          python3 - <<'PYTHON'
+          import json, pathlib
+          path = pathlib.Path('src-tauri/tauri.conf.json')
+          config = json.loads(path.read_text())
+          config['bundle']['resources'] = {'tools/adb/': 'tools/adb/'}
+          path.write_text(json.dumps(config, indent=2))
+          PYTHON
+      - run: npm ci
+      - name: Build
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          args=(--config "{\"version\":\"${{ needs.version.outputs.version }}\"}")
+          if [[ -n "${{ matrix.target }}" ]]; then args+=(--target "${{ matrix.target }}"); fi
+          npx tauri build "${args[@]}"
+      - name: Collect
+        shell: bash
+        run: |
+          mkdir dist
+          bundle=target/release/bundle
+          [[ -n "${{ matrix.target }}" ]] && bundle=target/${{ matrix.target }}/release/bundle
+          name=haneoka-${{ needs.version.outputs.version }}-${{ matrix.name }}
+          shopt -s nullglob
+          copy() { cp "$1" "dist/$2"; [[ -f "$1.sig" ]] && cp "$1.sig" "dist/$2.sig"; true; }
+          for file in $bundle/deb/*.deb; do copy "$file" "$name.deb"; done
+          for file in $bundle/rpm/*.rpm; do copy "$file" "$name.rpm"; done
+          for file in $bundle/appimage/*.AppImage; do copy "$file" "$name.AppImage"; done
+          for file in $bundle/msi/*.msi; do copy "$file" "$name.msi"; done
+          for file in $bundle/nsis/*.exe; do copy "$file" "$name-setup.exe"; done
+          for file in $bundle/dmg/*.dmg; do copy "$file" "$name.dmg"; done
+          for file in $bundle/macos/*.app.tar.gz; do copy "$file" "$name.app.tar.gz"; done
+          if [[ -d $bundle/macos/haneoka.app ]]; then
+            (cd $bundle/macos && ditto -c -k --keepParent haneoka.app "$GITHUB_WORKSPACE/dist/$name.zip")
+          fi
+          # Which package the updater installs on this platform.
+          case "${{ matrix.platform }}" in
+            windows) echo '{"${{ matrix.updater }}": "'$name'-setup.exe", "${{ matrix.updater }}-nsis": "'$name'-setup.exe", "${{ matrix.updater }}-msi": "'$name'.msi"}' ;;
+            macos) echo '{"${{ matrix.updater }}": "'$name'.app.tar.gz"}' ;;
+            linux) echo '{"${{ matrix.updater }}": "'$name'.AppImage"}' ;;
+          esac > "dist/updater-${{ matrix.name }}.json"
+          ls -la dist
+          ls dist/*.sig > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}-${{ needs.version.outputs.version }}
+          path: dist/*
+
+  android:
+    needs: version
+    if: inputs.platform == 'all' || inputs.platform == 'android'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.signing_environment }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: haneoka-gakuen/haneoka-app
+          ref: ${{ inputs.source_commit }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" "build-tools;35.0.0" "platforms;android-36" > /dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: android
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Android project
+        run: |
+          npx tauri android init --ci
+          # The generated project carries the template icon.
+          cp -R src-tauri/icons/android/. src-tauri/gen/android/app/src/main/res/
+          # A retried build after a failed download cannot reuse the configuration cache.
+          echo "org.gradle.configuration-cache=false" >> src-tauri/gen/android/gradle.properties
+          # services.gradle.org often times out; fetch the distribution with retries.
+          props=src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties
+          url=$(sed -n 's/^distributionUrl=//p' "$props" | sed 's/\\:/:/g')
+          curl -fsSL --retry 6 --retry-all-errors --retry-delay 15 --max-time 300 -o "$RUNNER_TEMP/gradle.zip" "$url"
+          sed -i "s#^distributionUrl=.*#distributionUrl=file://$RUNNER_TEMP/gradle.zip#" "$props"
+      - name: Build
+        run: |
+          config='{"version":"${{ needs.version.outputs.version }}","bundle":{"android":{"versionCode":${{ needs.version.outputs.android }}}}}'
+          # Gradle fetches the Kotlin compiler from GitHub releases, which time out at times.
+          for attempt in 1 2 3; do
+            npx tauri android build --ci --apk --target aarch64 --config "$config" && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 30
+          done
+          mkdir -p "$RUNNER_TEMP/arm64"
+          cp "$(find src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk' | head -1)" "$RUNNER_TEMP/arm64/haneoka.apk"
+          npx tauri android build --ci --apk --aab --target aarch64 x86_64 --config "$config"
+      - name: Sign
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          APP_TAG: ${{ inputs.source_tag }}
+        run: |
+          tools=$ANDROID_HOME/build-tools/35.0.0
+          mkdir dist
+          apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk' | head -1)
+          aab=$(find src-tauri/gen/android/app/build/outputs/bundle -name '*.aab' | head -1)
+          if [[ -z "$KEYSTORE" ]]; then
+            if [[ -n "$APP_TAG" ]]; then echo "::error::A release signing key is required for update-compatible Android releases."; exit 1; fi
+            keytool -genkeypair -keystore "$RUNNER_TEMP/debug.jks" -storepass android -keypass android -alias debug -keyalg RSA -dname CN=debug -validity 30
+            KEYSTORE_FILE=$RUNNER_TEMP/debug.jks; STORE_PASSWORD=android; KEY_ALIAS=debug; KEY_PASSWORD=android
+          else
+            KEYSTORE_FILE=$RUNNER_TEMP/release.jks
+            echo "$KEYSTORE" | base64 -d > "$KEYSTORE_FILE"
+          fi
+          sign() {
+            "$tools/zipalign" -f -p 4 "$1" "$RUNNER_TEMP/aligned.apk"
+            "$tools/apksigner" sign --v4-signing-enabled false --ks "$KEYSTORE_FILE" --ks-pass "pass:$STORE_PASSWORD" --ks-key-alias "$KEY_ALIAS" --key-pass "pass:$KEY_PASSWORD" \
+              --out "$2" "$RUNNER_TEMP/aligned.apk"
+          }
+          name=haneoka-${{ needs.version.outputs.version }}-android
+          sign "$apk" "dist/$name.apk"
+          sign "$RUNNER_TEMP/arm64/haneoka.apk" "dist/$name-arm64-v8a.apk"
+          cp "$aab" "dist/$name.aab"
+          jarsigner -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASSWORD" -keypass "$KEY_PASSWORD" "dist/$name.aab" "$KEY_ALIAS"
+          "$tools/apksigner" verify --print-certs "dist/$name.apk" | head -3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ needs.version.outputs.version }}
+          path: dist/*
+
+  ios:
+    needs: version
+    if: inputs.platform == 'all' || inputs.platform == 'ios'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: haneoka-gakuen/haneoka-app
+          ref: ${{ inputs.source_commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: ios
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: brew install xcodegen ldid
+      - name: Unsigned project
+        env:
+          # A placeholder team: the archive is built without signing, and the
+          # sideloading tool or TrollStore signs it on the reader's side.
+          APPLE_DEVELOPMENT_TEAM: "0000000000"
+        run: |
+          npx tauri ios init --ci
+          cp src-tauri/icons/ios/*.png src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/
+          python3 - <<'PYTHON'
+          import pathlib, re
+          path = pathlib.Path('src-tauri/gen/apple/project.yml')
+          text = path.read_text()
+          text = re.sub(r'(settingGroups:\n  app:\n    base:\n)', r'\1      CODE_SIGNING_ALLOWED: NO\n      CODE_SIGNING_REQUIRED: NO\n      CODE_SIGN_IDENTITY: ""\n', text, count=1)
+          assert 'CODE_SIGNING_ALLOWED' in text
+          path.write_text(text)
+          PYTHON
+          (cd src-tauri/gen/apple && xcodegen generate)
+      - name: Build without signing
+        env:
+          APPLE_DEVELOPMENT_TEAM: "0000000000"
+        run: |
+          # The archive needs no signature; only the App Store export does, and that step is expected to fail.
+          npx tauri ios build --ci --config '{"version":"${{ needs.version.outputs.version }}"}' || true
+          archive=$(find src-tauri/gen/apple/build -maxdepth 2 -name '*.xcarchive' | head -1)
+          test -n "$archive" && echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - name: Packages
+        run: |
+          mkdir -p dist build/ios/standard/Payload build/ios/trollstore/Payload
+          app=$(find "$ARCHIVE/Products/Applications" -maxdepth 1 -name '*.app' | head -1)
+          ditto "$app" "build/ios/standard/Payload/$(basename "$app")"
+          codesign --force --sign - --timestamp=none "build/ios/standard/Payload/$(basename "$app")"
+          ditto "build/ios/standard/Payload/$(basename "$app")" "build/ios/trollstore/Payload/$(basename "$app")"
+          name=haneoka-${{ needs.version.outputs.version }}-ios
+          (cd build/ios/standard && zip -qry "$GITHUB_WORKSPACE/dist/$name-unsigned.ipa" Payload)
+          binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "build/ios/trollstore/Payload/$(basename "$app")/Info.plist")
+          ldid -Spackaging/ios-trollstore.entitlements "build/ios/trollstore/Payload/$(basename "$app")/$binary"
+          (cd build/ios/trollstore && zip -qry "$GITHUB_WORKSPACE/dist/$name-trollstore.tipa" Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-${{ needs.version.outputs.version }}
+          path: dist/*
+
+  assemble:
+    if: inputs.source_tag != '' && inputs.platform == 'all'
+    needs: [version, desktop, android, ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release metadata
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          BUILD: ${{ needs.version.outputs.android }}
+          TAG: ${{ inputs.source_tag }}
+          REPOSITORY: haneoka-gakuen/haneoka-app
+        run: |
+          python3 - <<'PYTHON'
+          import datetime, json, os, pathlib
+          dist = pathlib.Path('dist')
+          version, tag, repository = os.environ['VERSION'], os.environ['TAG'], os.environ['REPOSITORY']
+          (dist / 'release-version.json').write_text(json.dumps({'version': version, 'buildNumber': int(os.environ['BUILD'])}) + '\n')
+          platforms = {}
+          for part in sorted(dist.glob('updater-*.json')):
+              for platform, name in json.loads(part.read_text()).items():
+                  platforms[platform] = {
+                      'signature': (dist / f'{name}.sig').read_text().strip(),
+                      'url': f'https://github.com/{repository}/releases/download/{tag}/{name}',
+                  }
+              part.unlink()
+          for signature in dist.glob('*.sig'):
+              signature.unlink()
+          (dist / 'updater.json').write_text(json.dumps({
+              'version': version,
+              'pub_date': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+              'platforms': platforms,
+          }, indent=2) + '\n')
+          PYTHON
+          (cd dist && sha256sum * > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-release-${{ needs.version.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
