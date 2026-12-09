@@ -118,6 +118,27 @@ async fn save_file(app: &AppHandle, name: &str, bytes: Vec<u8>) -> Result<bool> 
     Ok(true)
 }
 
+fn log_in_folder(path: &std::path::Path) -> Option<haneoka_core::device_log::GameLogSession> {
+    let mut root = Some(path);
+    for _ in 0..4 {
+        let directory = root?;
+        let logs = directory.join("DeviceLogs");
+        if logs.is_dir() {
+            let name = std::fs::read_dir(&logs).ok()?.filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name.len() == 12 && name.ends_with(".log"))
+                .max()?;
+            let text = std::fs::read_to_string(logs.join(name)).ok()?;
+            if let Some(log) = haneoka_core::device_log::latest(&text) {
+                return Some(log);
+            }
+        }
+        root = directory.parent();
+    }
+    None
+}
+
 /// The newest game log from a phone, a chosen file, or the platform's own source.
 async fn read_game_log(app: &AppHandle, source: Option<&str>) -> Result<Option<(String, String, String)>> {
     let pick = async || {
@@ -640,6 +661,9 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
                 #[cfg(desktop)]
                 {
                     let Some(path) = pick_folder(app).await else { return Ok(Value::Null) };
+                    if let Some(log) = log_in_folder(&path) {
+                        *state(app).log_session.lock().unwrap() = Some(game::Session::from_log(&log));
+                    }
                     tauri::async_runtime::spawn_blocking(move || {
                         let mut collector = SaveCollector::new();
                         haneoka_core::files::FileSource { collector: &mut collector, release }.add_path(&path);
@@ -852,6 +876,12 @@ async fn read_batches(app: &AppHandle, window: &WebviewWindow, batches: Vec<taur
     for batch in batches {
         for file in &batch.files {
             let Ok(bytes) = tokio::fs::read(&file.path).await else { continue };
+            if file.source.to_ascii_lowercase().ends_with(".log") {
+                if let Some(log) = haneoka_core::device_log::latest(&String::from_utf8_lossy(&bytes)) {
+                    *state(app).log_session.lock().unwrap() = Some(game::Session::from_log(&log));
+                    continue;
+                }
+            }
             collector.offer(
                 &bytes,
                 &haneoka_core::save::SaveCandidate {

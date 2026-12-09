@@ -549,7 +549,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 val modified = row[4] as Long
                 if (mime == Document.MIME_TYPE_DIR) {
                     if (name in SKIPPED) continue
-                    if (packageId != null && name != "files" && !ACCOUNT_DIR.matches(name)) continue
+                    if (packageId != null && name != "files" && name != "DeviceLogs" && !ACCOUNT_DIR.matches(name)) continue
                     walk(id, "$path/$name", depth + 1)
                 } else if (size == null || size in 1..MAX_FILE) {
                     val target = File(folder, out.size.toString())
