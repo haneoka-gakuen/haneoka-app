@@ -164,3 +164,52 @@ fn decodes_player_data() {
     assert_eq!(data["_memberCards"][0]["_exp"], 1000);
     assert_eq!(data["_supportCards"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn decodes_account_fields_from_a_log_session() {
+    let mut item = Vec::new();
+    field_varint(1, 35, &mut item);
+    field_varint(2, 117, &mut item);
+
+    let mut card = Vec::new();
+    field_varint(2, 7, &mut card);
+    field_varint(3, 1000, &mut card);
+
+    let mut score = Vec::new();
+    field_varint(1, 5_995_985, &mut score);
+    field_varint(2, 5, &mut score);
+    field_varint(3, 100037, &mut score);
+    field_varint(4, 3, &mut score);
+    field_varint(5, 1, &mut score);
+
+    let mut profile = Vec::new();
+    field_bytes(1, b"p-1", &mut profile);
+    field_bytes(2, "haneoka".as_bytes(), &mut profile);
+    field_varint(3, 9178800, &mut profile);
+    field_varint(6, 25749371824, &mut profile);
+    field_varint(7, 60, &mut profile);
+
+    let mut vip = Vec::new();
+    field_varint(1, 870515, &mut vip);
+    field_varint(7, 15, &mut vip);
+
+    let mut player = Vec::new();
+    field_bytes(1, &item, &mut player);
+    field_bytes(2, &card, &mut player);
+    field_bytes(10, &score, &mut player);
+    field_bytes(34, &profile, &mut player);
+    field_bytes(50, &vip, &mut player);
+    let mut response = Vec::new();
+    field_bytes(1, &player, &mut response);
+
+    let data = game::decode_player_data(&response).unwrap();
+    assert_eq!(data["_items"][0]["_masterId"], 35);
+    assert_eq!(data["_items"][0]["_amount"], 117);
+    assert_eq!(data["_liveMusicResults"][0]["_masterMusicId"], 100037);
+    assert_eq!(data["_liveMusicResults"][0]["_hardClearedStatus"], 30);
+    assert_eq!(data["_profileId"], "25749371824");
+    assert_eq!(data["_name"], "haneoka");
+    assert_eq!(data["_exp"], 9178800);
+    assert_eq!(data["_favoriteMemberCardId"], 60);
+    assert_eq!(data["_vip"]["_rank"], 15);
+}

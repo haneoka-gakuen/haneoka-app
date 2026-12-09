@@ -228,6 +228,25 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         readBatch(invoke) { folder -> shizukuRead(args.packageId, folder) }
     }
 
+    /** The newest DeviceLogs file, read with the same Shizuku shell access. */
+    @Command
+    fun shizukuReadLog(invoke: Invoke) {
+        val args = invoke.parseArgs(PackageArgs::class.java)
+        background(invoke) {
+            require(args.packageId in PACKAGES) { "unknown package" }
+            check(shizukuStatusText() == "ready") { "Shizuku is unavailable" }
+            val root = "/sdcard/Android/data/${args.packageId}/files/DeviceLogs"
+            val name = run("ls", "-1p", root)
+                ?.lines()
+                ?.map(String::trim)
+                ?.filter { LOG.matches(it) }
+                ?.maxOrNull()
+                ?: return@background JSObject()
+            val bytes = readBytes("cat", "$root/$name") ?: return@background JSObject()
+            JSObject().put("name", name).put("text", String(bytes, Charsets.UTF_8))
+        }
+    }
+
     @Command
     fun grantedFolders(invoke: Invoke) {
         val folders = JSArray()
@@ -456,6 +475,12 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         output.toString("UTF-8")
     }
 
+    private fun readBytes(vararg argv: String): ByteArray? = process(argv) { input ->
+        val output = ByteArrayOutputStream()
+        if (!copy(input, output)) throw IOException("File is too large")
+        output.toByteArray()
+    }
+
     /** Runs argv as the shell user, without a shell, so paths need no quoting. */
     private fun <T> process(argv: Array<out String>, read: (InputStream) -> T): T? {
         val service = IShizukuService.Stub.asInterface(Shizuku.getBinder()) ?: throw IOException("Shizuku disconnected")
@@ -551,6 +576,7 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
         private const val MAX_FILE = 16L shl 20
         private val PACKAGES = listOf("com.bilibili.sirius.official", "com.bilibili.sirius", "com.bushiroad.sirius")
         private val ACCOUNT_DIR = Regex("^[0-9a-fA-F]{16,128}$")
+        private val LOG = Regex("^\\d{8}\\.log$")
         private val SKIPPED = setOf(
             "EncryptedBundles", "Addressables", "Master", "RemoteCatalog", "il2cpp", "Unity", "UnityCache", "cache", "tmp",
             "com.unity3d.player",

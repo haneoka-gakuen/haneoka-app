@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::proto::{Field, FormatError, Reader};
-use crate::save::{DocumentKind, GameSave, SaveDocument};
+use crate::save::{region_of_profile, DocumentKind, GameRelease, GameSave, SaveDocument};
 
 pub const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -44,11 +44,17 @@ impl Region {
     }
 
     pub fn of(save: &GameSave) -> Option<Self> {
-        match save.region()? {
-            "jp" => Some(Region::Jp),
-            "tw" => Some(Region::Hmt),
-            "en" => Some(Region::En),
-            "kr" => Some(Region::Ko),
+        Self::of_profile(&save.profile_id, save.release)
+    }
+
+    /// A logged-in player's region, from the 11-digit ID or the installed release.
+    pub fn of_profile(profile_id: &str, release: Option<GameRelease>) -> Option<Self> {
+        match region_of_profile(profile_id) {
+            Some("jp") => Some(Region::Jp),
+            Some("tw") => Some(Region::Hmt),
+            Some("en") => Some(Region::En),
+            Some("kr") => Some(Region::Ko),
+            _ if release == Some(GameRelease::Jp) => Some(Region::Jp),
             _ => None,
         }
     }
@@ -60,6 +66,7 @@ pub struct Session {
     player_id: String,
     credential: String,
     device_id: Option<String>,
+    bid: Option<String>,
 }
 
 impl Session {
@@ -68,7 +75,19 @@ impl Session {
         if let Some(device) = &self.device_id {
             out.push(("x-device-id", device.clone()));
         }
+        if let Some(bid) = &self.bid {
+            out.push(("x-player-bid", bid.clone()));
+        }
         out
+    }
+
+    pub fn from_log(log: &crate::device_log::GameLogSession) -> Self {
+        Self {
+            player_id: log.player_id.clone(),
+            credential: log.credential.clone(),
+            device_id: None,
+            bid: log.bid.clone(),
+        }
     }
 }
 
@@ -79,6 +98,7 @@ pub fn session(save: &GameSave) -> Option<Session> {
         player_id: text("_playerId")?,
         credential: text("_authorizationKey")?,
         device_id: text("_deviceId"),
+        bid: text("_playerBid"),
     })
 }
 
@@ -602,12 +622,16 @@ fn tgw_points(player: &[u8]) -> Result<Option<u32>, FormatError> {
     Ok(points)
 }
 
+async fn read_player_data_in(session: &Session, region: Region, proxy: Option<&Proxy>) -> Result<Vec<u8>, GameError> {
+    let (bytes, _) = authenticated(session, region, "app.player.PlayerService/GetPlayerData", proxy).await?;
+    Ok(bytes)
+}
+
 async fn read_player_data(save: &GameSave, proxy: Option<&Proxy>) -> Result<Vec<u8>, GameError> {
     let (Some(session), Some(region)) = (session(save), Region::of(save)) else {
         return Err(GameError("no_session"));
     };
-    let (bytes, _) = authenticated(&session, region, "app.player.PlayerService/GetPlayerData", proxy).await?;
-    Ok(bytes)
+    read_player_data_in(&session, region, proxy).await
 }
 
 pub async fn read_tgw_points(save: &GameSave, proxy: Option<&Proxy>) -> Result<Option<u32>, GameError> {
@@ -629,11 +653,115 @@ pub fn decode_player_data(response: &[u8]) -> Result<Map<String, Value>, FormatE
 
 fn decode_player(player: &[u8]) -> Result<Map<String, Value>, FormatError> {
     let mut out: Map<String, Value> = PLAYER_COLLECTIONS.iter().map(|(_, key, _)| ((*key).to_owned(), json!([]))).collect();
+    out.insert("_items".into(), json!([]));
+    let mut scores: std::collections::BTreeMap<i64, Map<String, Value>> = std::collections::BTreeMap::new();
     let mut records = 0;
     let mut reader = Reader::new(player);
     while let Some((number, field)) = reader.next()? {
-        let Some((_, key, spec)) = PLAYER_COLLECTIONS.iter().find(|(n, _, _)| *n == number) else { continue };
         let Field::Bytes(value) = field else { continue };
+        if number == 1 {
+            records += 1;
+            if records > 10000 {
+                return Err(FormatError("player_data_size"));
+            }
+            let mut item = Reader::new(value);
+            let (mut master, mut amount) = (0u64, 0u64);
+            while let Some((field, value)) = item.next()? {
+                match (field, value) {
+                    (1, Field::Varint(v)) => master = v,
+                    (2, Field::Varint(v)) => amount = v,
+                    _ => {}
+                }
+            }
+            if master == 0 || amount > i64::MAX as u64 {
+                return Err(FormatError("player_data_item"));
+            }
+            let id = json!(master as i64);
+            out["_items"].as_array_mut().unwrap().push(json!({
+                "_masterId": id, "_count": amount as i64, "_masterItemId": id, "_amount": amount as i64,
+            }));
+            continue;
+        }
+        if number == 10 {
+            records += 1;
+            if records > 10000 {
+                return Err(FormatError("player_data_size"));
+            }
+            let mut score = Reader::new(value);
+            let (mut high, mut status, mut music, mut difficulty, mut mode) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            while let Some((field, value)) = score.next()? {
+                match (field, value) {
+                    (1, Field::Varint(v)) => high = v,
+                    (2, Field::Varint(v)) => status = v,
+                    (3, Field::Varint(v)) => music = v,
+                    (4, Field::Varint(v)) => difficulty = v,
+                    (5, Field::Varint(v)) => mode = v,
+                    _ => {}
+                }
+            }
+            if mode != 1 || !(1..=4).contains(&difficulty) || music == 0 {
+                continue;
+            }
+            let cleared = match status {
+                2 | 3 => 10,
+                4 => 20,
+                5 => 30,
+                _ => 0,
+            };
+            let name = ["easy", "normal", "hard", "expert"][difficulty as usize - 1];
+            let row = scores.entry(music as i64).or_insert_with(|| {
+                let mut row = Map::new();
+                row.insert("_masterMusicId".into(), json!(music as i64));
+                row
+            });
+            let cleared_key = format!("_{name}ClearedStatus");
+            if cleared > row.get(&cleared_key).and_then(Value::as_u64).unwrap_or(0) {
+                row.insert(cleared_key, json!(cleared));
+            }
+            let high_key = format!("_{name}HighScore");
+            if high > row.get(&high_key).and_then(Value::as_u64).unwrap_or(0) {
+                row.insert(high_key, json!(high));
+            }
+            continue;
+        }
+        if number == 34 {
+            let mut profile = Reader::new(value);
+            let (mut profile_id, mut text_id, mut name, mut rank_exp, mut favorite) = (0u64, String::new(), String::new(), 0u64, 0u64);
+            while let Some((field, value)) = profile.next()? {
+                match (field, value) {
+                    (1, Field::Bytes(v)) => text_id = String::from_utf8_lossy(v).into_owned(),
+                    (2, Field::Bytes(v)) => name = String::from_utf8_lossy(v).into_owned(),
+                    (3, Field::Varint(v)) => rank_exp = v,
+                    (6, Field::Varint(v)) => profile_id = v,
+                    (7, Field::Varint(v)) => favorite = v,
+                    _ => {}
+                }
+            }
+            let id = if profile_id > 0 { profile_id.to_string() } else { text_id };
+            if !id.is_empty() {
+                out.insert("_profileId".into(), json!(id));
+            }
+            if !name.is_empty() {
+                out.insert("_name".into(), json!(name));
+            }
+            out.insert("_exp".into(), json!(rank_exp as i64));
+            out.insert("_favoriteMemberCardId".into(), json!(favorite as i64));
+            continue;
+        }
+        if number == 50 {
+            let mut vip = Reader::new(value);
+            let mut rank = 0u64;
+            while let Some((field, value)) = vip.next()? {
+                if let (7, Field::Varint(v)) = (field, value) {
+                    rank = v;
+                }
+            }
+            if rank > 0 {
+                out.insert("_vip".into(), json!({ "_rank": rank as i64 }));
+            }
+            continue;
+        }
+        let Some((_, key, spec)) = PLAYER_COLLECTIONS.iter().find(|(n, _, _)| *n == number) else { continue };
         records += 1;
         if records > 10000 {
             return Err(FormatError("player_data_size"));
@@ -650,6 +778,7 @@ fn decode_player(player: &[u8]) -> Result<Map<String, Value>, FormatError> {
         }
         out.get_mut(*key).unwrap().as_array_mut().unwrap().push(Value::Object(row));
     }
+    out.insert("_liveMusicResults".into(), Value::Array(scores.into_values().map(Value::Object).collect()));
     // An omitted friendship list does not replace progress in the local save.
     if out["_characterFriendships"].as_array().is_some_and(Vec::is_empty) {
         out.remove("_characterFriendships");
@@ -719,6 +848,9 @@ pub async fn refresh(save: &GameSave, proxy: Option<&Proxy>) -> Result<GameSave,
     for (key, value) in fresh {
         next.insert(key, value);
     }
+    if updated.name.is_none() {
+        updated.name = next.get("_name").and_then(Value::as_str).map(str::to_owned);
+    }
     cache.insert("_player".into(), Value::Object(next));
     if let Ok(Some(points)) = tgw_points(observed) {
         cache.insert(TGW_POINTS_KEY.into(), json!(points));
@@ -730,6 +862,63 @@ pub async fn refresh(save: &GameSave, proxy: Option<&Proxy>) -> Result<GameSave,
         SaveDocument { kind: DocumentKind::Cache, data: cache, modified_at: Some(chrono::Utc::now()) },
     );
     Ok(updated)
+}
+
+/// Imports an account whose session came from a device log. The game's
+/// session player ID is not the in-game profile ID, so the server profile is
+/// read first; the region is that of the server that accepts the session.
+pub async fn import_account(
+    log: &crate::device_log::GameLogSession,
+    release: GameRelease,
+    source: String,
+    proxy: Option<&Proxy>,
+) -> Result<GameSave, GameError> {
+    let session = Session::from_log(log);
+    let candidates: Vec<Region> = if release == GameRelease::Jp {
+        vec![Region::Jp]
+    } else {
+        vec![Region::Hmt, Region::En, Region::Ko, Region::Jp]
+    };
+    let mut last = GameError("game_log_region");
+    for region in candidates {
+        let response = match read_player_data_in(&session, region, proxy).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                last = error;
+                continue;
+            }
+        };
+        let observed = player_data(&response)?;
+        let fresh = decode_player(observed)?;
+        let profile_id = fresh.get("_profileId").and_then(Value::as_str).filter(|id| !id.is_empty())
+            .ok_or(GameError("player_data_unrecognized"))?.to_owned();
+        let actual_release = if region == Region::Jp { GameRelease::Jp } else { release };
+        let points = tgw_points(observed).ok().flatten();
+        let name = fresh.get("_name").and_then(Value::as_str).map(str::to_owned);
+        let mut certification = Map::new();
+        certification.insert("_playerId".into(), json!(session.player_id));
+        certification.insert("_authorizationKey".into(), json!(session.credential));
+        certification.insert("_playerBid".into(), json!(session.bid));
+        let mut persist = Map::new();
+        persist.insert("_certification".into(), Value::Object(certification));
+        let mut cache = Map::new();
+        cache.insert("_player".into(), Value::Object(fresh));
+        if let Some(points) = points {
+            cache.insert(TGW_POINTS_KEY.into(), json!(points));
+        }
+        let mut documents = std::collections::BTreeMap::new();
+        let now = Some(chrono::Utc::now());
+        documents.insert(DocumentKind::Persist, SaveDocument { kind: DocumentKind::Persist, data: persist, modified_at: now });
+        documents.insert(DocumentKind::Cache, SaveDocument { kind: DocumentKind::Cache, data: cache, modified_at: now });
+        return Ok(GameSave {
+            profile_id,
+            name,
+            release: Some(actual_release),
+            source,
+            documents,
+        });
+    }
+    Err(last)
 }
 
 /// The client version the region's server recommends now.

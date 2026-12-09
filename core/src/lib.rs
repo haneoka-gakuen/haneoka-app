@@ -3,6 +3,7 @@
 //! session. Everything the reader sees is drawn by the website.
 
 pub mod codec;
+pub mod device_log;
 pub mod export;
 pub mod files;
 pub mod direct;

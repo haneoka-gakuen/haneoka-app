@@ -26,6 +26,12 @@ pub struct AdbDevice {
     pub model: Option<String>,
 }
 
+pub struct AdbLog {
+    pub release: GameRelease,
+    pub name: String,
+    pub text: String,
+}
+
 pub struct Adb {
     path: PathBuf,
 }
@@ -164,6 +170,33 @@ impl Adb {
 
     /// Offers every small file in the release's account directories; returns
     /// whether the game's folder exists on the phone.
+    /// The newest `DeviceLogs/YYYYMMDD.log` in any installed release.
+    pub async fn latest_log(&self, serial: &str) -> Result<Option<AdbLog>, AdbError> {
+        let mut latest: Option<(GameRelease, String)> = None;
+        for release in GameRelease::ALL {
+            let root = format!("/sdcard/Android/data/{}/files/DeviceLogs", release.package_id());
+            let listing = self.shell(serial, &format!("ls -1p {}", quote(&root))).await?;
+            let name = listing
+                .lines()
+                .map(str::trim)
+                .filter(|name| {
+                    name.len() == 12
+                        && name.ends_with(".log")
+                        && name[..8].bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .max();
+            if let Some(name) = name {
+                if latest.as_ref().is_none_or(|(_, current)| name > current.as_str()) {
+                    latest = Some((release, name.to_owned()));
+                }
+            }
+        }
+        let Some((release, name)) = latest else { return Ok(None) };
+        let root = format!("/sdcard/Android/data/{}/files/DeviceLogs", release.package_id());
+        let bytes = self.cat(serial, &format!("{root}/{name}")).await?;
+        Ok(Some(AdbLog { release, name, text: String::from_utf8_lossy(&bytes).into_owned() }))
+    }
+
     pub async fn scan(&self, serial: &str, release: GameRelease, collector: &mut SaveCollector) -> Result<bool, AdbError> {
         let root = format!("/sdcard/Android/data/{}/files", release.package_id());
         let top = self.shell(serial, &format!("ls -1p {}", quote(&root))).await?;

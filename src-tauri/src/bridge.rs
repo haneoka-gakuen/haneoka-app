@@ -118,6 +118,48 @@ async fn save_file(app: &AppHandle, name: &str, bytes: Vec<u8>) -> Result<bool> 
     Ok(true)
 }
 
+/// The newest game log from a phone, a chosen file, or the platform's own source.
+async fn read_game_log(app: &AppHandle, source: Option<&str>) -> Result<Option<(String, String, String)>> {
+    let pick = async || {
+        let Some(files) = pick_files(app).await else { return Ok(None) };
+        let Some(file) = files.into_iter().next() else { return Ok(None) };
+        let Some((bytes, name)) = read_picked(app, file).await else { return Ok(None) };
+        Ok(Some((String::from_utf8_lossy(&bytes).into_owned(), name, String::new())))
+    };
+    if source == Some("files") {
+        return pick().await;
+    }
+    #[cfg(desktop)]
+    if source != Some("shizuku") {
+        if let Ok(adb) = adb(app) {
+            let devices = adb.devices().await.map_err(|error| error.0)?;
+            if let Some(device) = devices.into_iter().find(|device| device.state == "device") {
+                if let Some(log) = adb.latest_log(&device.serial).await.map_err(|error| error.0)? {
+                    return Ok(Some((log.text, log.name, log.release.package_id().to_owned())));
+                }
+            }
+        } else if source == Some("adb") {
+            return Err("adb_missing".into());
+        }
+        if source == Some("adb") {
+            return Ok(None);
+        }
+    }
+    #[cfg(target_os = "android")]
+    if source != Some("adb") {
+        for release in GameRelease::ALL {
+            let Ok(value) = app.device().shizuku_read_log(release.package_id()).await else { continue };
+            let (Some(name), Some(text)) = (value["name"].as_str(), value["text"].as_str()) else { continue };
+            return Ok(Some((text.to_owned(), name.to_owned(), release.package_id().to_owned())));
+        }
+    }
+    if source.is_none() {
+        return pick().await;
+    }
+    let _ = (app, source);
+    Ok(None)
+}
+
 fn release_arg(args: &Value) -> Option<GameRelease> {
     text(args, "release").and_then(|r| GameRelease::from_package(r).or_else(|| GameRelease::from_name(r)))
 }
@@ -494,6 +536,40 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
         "download" => {
             let data = base64::engine::general_purpose::STANDARD.decode(text(args, "data").unwrap_or_default()).map_err(|e| e.to_string())?;
             Ok(json!(save_file(app, text(args, "name").unwrap_or("download"), data).await?))
+        }
+        "readGameLog" => {
+            if !crate::local_page(&window.url().map_err(|error| error.to_string())?)
+                && crate::site_origin(&window.url().map_err(|error| error.to_string())?).is_none()
+            {
+                return Err("origin".into());
+            }
+            Ok(match read_game_log(app, text(args, "source")).await? {
+                Some((text, name, package)) => json!({ "text": text, "name": name, "package": package }),
+                None => Value::Null,
+            })
+        }
+        "gameLogImport" => {
+            if crate::site_origin(&window.url().map_err(|error| error.to_string())?).is_none()
+                && !crate::local_page(&window.url().map_err(|error| error.to_string())?)
+            {
+                return Err("origin".into());
+            }
+            let Some((text, name, package)) = read_game_log(app, text(args, "source")).await? else {
+                return Err("game_log_empty".into());
+            };
+            let session = haneoka_core::device_log::latest(&text).ok_or("game_log_no_session")?;
+            let release = GameRelease::from_package(&package).unwrap_or_else(|| {
+                match haneoka_core::save::region_of_profile(&session.player_id) {
+                    Some("jp") => GameRelease::Jp,
+                    _ => GameRelease::IntlOfficial,
+                }
+            });
+            let updated = game::import_account(
+                &session, release, format!("DeviceLogs/{name}"), platform::game_proxy().as_ref(),
+            ).await.map_err(|error| error.0.to_owned())?;
+            let key = state(app).accounts.put(updated).map_err(|error| error.to_string())?.key();
+            accounts_changed(&window);
+            Ok(json!({ "key": key }))
         }
         "saveSources" => {
             let mut sources = vec!["files"];
