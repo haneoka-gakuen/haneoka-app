@@ -10,8 +10,9 @@ export function showHistoryHelp() {
   dialog.setAttribute("aria-labelledby", "history-help-title");
   dialog.innerHTML = `<h2 id="history-help-title">${escape(t("readHelpTitle"))}</h2>
     <div class="dialog__body"><p>${escape(t("readHelpSummary"))}</p>
+    <p>${escape(t("readHelpCredentials"))}</p>
     <ol><li>${escape(t("readHelpStep1"))}</li><li>${escape(t("readHelpStep2"))}</li><li>${escape(t("readHelpStep3"))}</li></ol>
-    <p>${escape(t("readHelpCredentials"))}</p><p>${escape(t("readHelpPrivacy"))}</p><p>${escape(t("readHelpOther"))}</p></div>
+    <p>${escape(t("readHelpPrivacy"))}</p><p>${escape(t("readHelpOther"))}</p></div>
     <div class="dialog__actions"><button class="button button--text" type="button">${escape(t("close"))}</button></div>`;
   dialog.querySelector("button").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => { dialog.remove(); if (previous?.isConnected) previous.focus(); }, { once: true });

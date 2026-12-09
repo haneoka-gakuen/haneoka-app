@@ -13,10 +13,9 @@
     <script type="module">
       import { call, setup, t, icon, escape, bar, snackbar, RELEASES, date, info, returnToSavePage, site, locale, joinNatural, list as nameList } from "./app.js";
 
-      import { historyHelpButton, installHistoryHelp, showReadingFailure } from "./history-help.js";
+      import { showReadingFailure } from "./history-help.js";
 
       await setup();
-      installHistoryHelp();
       const query = new URLSearchParams(location.search);
       const updating = query.get("update");
       const from = query.get("from");
@@ -29,7 +28,18 @@
         : "";
       document.title = t("importTitle");
       const header = document.getElementById("bar");
-      header.innerHTML = bar({ title: t("importTitle"), back, actions: historyHelpButton() });
+      header.innerHTML = bar({
+        title: t("importTitle"),
+        back,
+        actions: `<button class="icon-button" type="button" data-import-help aria-label="${escape(t("methodsTitle"))}">${icon("help")}</button>`,
+      });
+      header.querySelector("[data-import-help]").addEventListener("click", () => {
+        const steps = document.querySelector("details[data-steps]");
+        if (!steps) return;
+        steps.open = true;
+        steps.querySelector("summary")?.focus({ preventScroll: true });
+        steps.scrollIntoView({ block: "nearest" });
+      });
       header.querySelector("a").addEventListener("click", (event) => {
         event.preventDefault();
         returnToSavePage(back, updating ? from === "save" : from === "saves" || from === "account");
