@@ -93,7 +93,7 @@ pub fn region_name(region: &str) -> Option<&'static str> {
 pub enum DocumentKind {
     /// `LocalCacheData`: settings plus `_player`, the account's progress.
     Cache,
-    /// `LocalPersistData`: latest live result, story resume points, the session.
+    /// `LocalPersistData`: latest live result, story resume points and selections.
     Persist,
     /// `LocalPermanentData`: device-level flags.
     Permanent,

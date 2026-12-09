@@ -8,7 +8,7 @@
 The app shows the live website in the system web view and adds what a browser cannot do:
 
 - Read game saves from the phone's own game folder (Shizuku, or a folder grant on Android 8–12), a phone connected over USB or wireless debugging, an iPhone backup, or files and folders
-- Keep those saves on the device and read gacha history and current card progress from the game's servers with the save's own session
+- Read the latest game log from the phone or a copied log file, and use that session for account imports, gacha history and current progress
 - Provider sign-in in the system browser, file downloads and fullscreen playback
 
 ## Install

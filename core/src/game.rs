@@ -1,5 +1,5 @@
-//! Reads from the game's own servers with the session a save already holds:
-//! gacha history and the current card, character and band item progress.
+//! Reads from the game's own servers with the session the latest game log
+//! supplies: account progress, gacha history, TGW points and song progress.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -60,8 +60,8 @@ impl Region {
     }
 }
 
-/// The certification a `LocalPersistData` document holds. Kept in memory
-/// only for the request.
+/// The in-memory player session a device log supplies.
+#[derive(Clone)]
 pub struct Session {
     player_id: String,
     credential: String,
@@ -91,16 +91,6 @@ impl Session {
     }
 }
 
-pub fn session(save: &GameSave) -> Option<Session> {
-    let certification = save.documents.get(&DocumentKind::Persist)?.data.get("_certification")?.as_object()?;
-    let text = |key: &str| certification.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-    Some(Session {
-        player_id: text("_playerId")?,
-        credential: text("_authorizationKey")?,
-        device_id: text("_deviceId"),
-        bid: text("_playerBid"),
-    })
-}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -569,13 +559,14 @@ pub fn decode_history(bytes: &[u8], server: &str, client_version: &str, account_
 }
 
 /// The account's gacha history as the website's importer takes it.
-pub async fn read_history(save: &GameSave, proxy: Option<&Proxy>) -> Result<(String, String), GameError> {
-    let (session, region) = match (session(save), Region::of(save)) {
-        (Some(s), Some(r)) => (s, r),
-        _ => return Err(GameError("history_missing_session")),
-    };
+pub async fn read_history(
+    save: &GameSave,
+    session: &Session,
+    region: Region,
+    proxy: Option<&Proxy>,
+) -> Result<(String, String), GameError> {
     let key = history_key(save).ok_or(GameError("history_missing_session"))?;
-    let (bytes, version) = authenticated(&session, region, "app.gacha.GachaService/History", proxy).await?;
+    let (bytes, version) = authenticated(session, region, "app.gacha.GachaService/History", proxy).await?;
     let portable = sha(&format!("{}:{key}", region.id()));
     let snapshot = decode_history(&bytes, region.id(), &version, Some(&portable))?;
     Ok((format!("{key}.json"), snapshot.to_string()))
@@ -627,15 +618,12 @@ async fn read_player_data_in(session: &Session, region: Region, proxy: Option<&P
     Ok(bytes)
 }
 
-async fn read_player_data(save: &GameSave, proxy: Option<&Proxy>) -> Result<Vec<u8>, GameError> {
-    let (Some(session), Some(region)) = (session(save), Region::of(save)) else {
-        return Err(GameError("no_session"));
-    };
-    read_player_data_in(&session, region, proxy).await
-}
-
-pub async fn read_tgw_points(save: &GameSave, proxy: Option<&Proxy>) -> Result<Option<u32>, GameError> {
-    let response = read_player_data(save, proxy).await?;
+pub async fn read_tgw_points(
+    session: &Session,
+    region: Region,
+    proxy: Option<&Proxy>,
+) -> Result<Option<u32>, GameError> {
+    let response = read_player_data_in(session, region, proxy).await?;
     Ok(tgw_points(player_data(&response)?)?)
 }
 
@@ -794,8 +782,12 @@ fn ids(rows: Option<&Value>) -> std::collections::HashSet<String> {
 
 /// GetPlayerDataResponse.playerData (1) → PlayerData.playerMissionData (24)
 /// → PlayerMissionData.missionCounters (1).
-pub async fn read_mission_counters(save: &GameSave, proxy: Option<&Proxy>) -> Result<Vec<Value>, GameError> {
-    let bytes = read_player_data(save, proxy).await?;
+pub async fn read_mission_counters(
+    session: &Session,
+    region: Region,
+    proxy: Option<&Proxy>,
+) -> Result<Vec<Value>, GameError> {
+    let bytes = read_player_data_in(session, region, proxy).await?;
     let mut counters = Vec::new();
     let mut response = Reader::new(&bytes);
     while let Some((field, value)) = response.next()? {
@@ -828,8 +820,13 @@ pub async fn read_mission_counters(save: &GameSave, proxy: Option<&Proxy>) -> Re
 /// The save with its card, character, friendship and band item lists updated from the
 /// game server's current ones. A response missing cards the save already has
 /// is refused: cards are never lost in the game.
-pub async fn refresh(save: &GameSave, proxy: Option<&Proxy>) -> Result<GameSave, GameError> {
-    let response = read_player_data(save, proxy).await?;
+pub async fn refresh(
+    save: &GameSave,
+    session: &Session,
+    region: Region,
+    proxy: Option<&Proxy>,
+) -> Result<GameSave, GameError> {
+    let response = read_player_data_in(session, region, proxy).await?;
     let observed = player_data(&response)?;
     let fresh = decode_player(observed)?;
     let player = save.player().cloned().unwrap_or_default();
@@ -895,21 +892,16 @@ pub async fn import_account(
         let actual_release = if region == Region::Jp { GameRelease::Jp } else { release };
         let points = tgw_points(observed).ok().flatten();
         let name = fresh.get("_name").and_then(Value::as_str).map(str::to_owned);
-        let mut certification = Map::new();
-        certification.insert("_playerId".into(), json!(session.player_id));
-        certification.insert("_authorizationKey".into(), json!(session.credential));
-        certification.insert("_playerBid".into(), json!(session.bid));
-        let mut persist = Map::new();
-        persist.insert("_certification".into(), Value::Object(certification));
         let mut cache = Map::new();
         cache.insert("_player".into(), Value::Object(fresh));
         if let Some(points) = points {
             cache.insert(TGW_POINTS_KEY.into(), json!(points));
         }
         let mut documents = std::collections::BTreeMap::new();
-        let now = Some(chrono::Utc::now());
-        documents.insert(DocumentKind::Persist, SaveDocument { kind: DocumentKind::Persist, data: persist, modified_at: now });
-        documents.insert(DocumentKind::Cache, SaveDocument { kind: DocumentKind::Cache, data: cache, modified_at: now });
+        documents.insert(
+            DocumentKind::Cache,
+            SaveDocument { kind: DocumentKind::Cache, data: cache, modified_at: Some(chrono::Utc::now()) },
+        );
         return Ok(GameSave {
             profile_id,
             name,

@@ -43,7 +43,6 @@ fn groups_documents_by_account() {
     assert_eq!(save.server(), Some("jp"));
     assert_eq!(save.key(), "jp-51234567890");
     assert_eq!(save.player_rank(), Some(42));
-    assert!(game::session(&save).is_some());
     assert_eq!(game::Region::of(&save), Some(game::Region::Jp));
 }
 
