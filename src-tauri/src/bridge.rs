@@ -5,6 +5,7 @@ use base64::Engine;
 use haneoka_core::save::{GameRelease, GameSave, SaveCollector};
 use haneoka_core::{export, game};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tauri_plugin_fs::FsExt;
@@ -50,26 +51,38 @@ fn store(app: &AppHandle, saves: Vec<GameSave>) -> Result<Vec<String>> {
         .collect()
 }
 
+fn queue_imports(app: &AppHandle, window: &WebviewWindow, keys: &[String]) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    crate::save_import::enqueue(&state(app), keys)?;
+    let jobs: Vec<_> = crate::save_import::jobs(&state(app))
+        .into_iter().filter(|job| keys.contains(&job.key)).collect();
+    let uploader = app.clone();
+    let uploads = jobs.clone();
+    tauri::async_runtime::spawn(async move {
+        for job in uploads.iter().filter(|job| job.actions.iter().any(|action| action == "save")) {
+            if let Err(error) = upload_imported_save(&uploader, job).await {
+                log::debug!("private save remains queued: {error}");
+            }
+        }
+    });
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for job in &jobs {
+            for action in job.actions.iter().filter(|action| matches!(action.as_str(), "team" | "songs" | "history")) {
+                let _ = prepare_save_import(&app, &job.id, action).await;
+            }
+        }
+    });
+    accounts_changed(window);
+    Ok(())
+}
+
 fn imported(app: &AppHandle, window: &WebviewWindow, collector: SaveCollector) -> Result<Value> {
     let unreadable = collector.unreadable;
     let keys = store(app, collector.saves())?;
-    if !keys.is_empty() {
-        if let Err(error) = crate::save_import::enqueue(&state(app), &keys) {
-            log::warn!("save import queue: {error}");
-        } else {
-            let jobs: Vec<_> = crate::save_import::jobs(&state(app))
-                .into_iter().filter(|job| keys.contains(&job.key)).collect();
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                for job in &jobs {
-                    for action in job.actions.iter().filter(|action| matches!(action.as_str(), "team" | "songs" | "history")) {
-                        let _ = prepare_save_import(&app, &job.id, action).await;
-                    }
-                }
-            });
-        }
-        accounts_changed(window);
-    }
+    queue_imports(app, window, &keys)?;
     Ok(json!({ "keys": keys, "unreadable": unreadable }))
 }
 
@@ -263,6 +276,53 @@ async fn site_session(app: &AppHandle, origin: &str) -> Option<String> {
     (!header.is_empty()).then_some(header)
 }
 
+/// Sync the private snapshot while the reader is still on the App's own import or save page.
+async fn upload_imported_save(app: &AppHandle, job: &crate::save_import::Job) -> Result<()> {
+    let Some(owner) = job.owner.as_deref() else { return Ok(()) };
+    let state = state(app);
+    if crate::save_import::options(&state)["save"] != true
+        || state.preference("saveImportOwner").as_str() != Some(owner)
+    {
+        return Ok(());
+    }
+    let Some(save) = state.accounts.find(&job.key) else { return Ok(()) };
+    if save.server() != Some(job.server.as_str())
+        || save.modified_at().map(|date| date.timestamp_millis()) != job.saved_at
+        || haneoka_core::save::region_of_profile(&save.profile_id).is_none()
+    {
+        return Ok(());
+    }
+    let origin = crate::current_origin(app);
+    let Some(cookie) = site_session(app, &origin).await else { return Ok(()) };
+    if !crate::save_import::jobs(&state).iter().any(|current|
+        current.id == job.id && current.actions.iter().any(|action| action == "save")) {
+        return Ok(());
+    }
+    let identity = format!("private-save:{}:{}", job.server, save.profile_id);
+    let digest = format!("{:x}", Sha256::digest(identity));
+    let slot = &digest[..32];
+    let snapshot: Value = serde_json::from_slice(&export::full(&save)).map_err(|error| error.to_string())?;
+    let body = serde_json::to_vec(&json!({
+        "snapshot": snapshot,
+        "label": save.name.as_deref().unwrap_or(""),
+        "profile": {
+            "uid": save.profile_id, "name": save.name,
+            "rank": save.player_rank(), "server": save.server(),
+        },
+    })).map_err(|error| error.to_string())?;
+    if body.len() > 16 * 1024 * 1024 { return Err("save_too_large".into()); }
+    let headers = [
+        ("Cookie", cookie.as_str()), ("Origin", origin.as_str()),
+        ("X-Haneoka-Expected-User", owner), ("Content-Type", "application/json"),
+    ];
+    let (status, content) = haneoka_core::http::request("PUT", &format!("{origin}/api/v1/account/private-game-saves/{slot}"),
+        &headers, Some(&body), 64 * 1024).await.map_err(|error| error.0.to_owned())?;
+    if !(200..300).contains(&status) { return Err("save_cloud_unavailable".into()); }
+    let result: Value = serde_json::from_slice(&content).map_err(|error| error.to_string())?;
+    if result["save"]["id"].as_str() != Some(slot) { return Err("save_scope_changed".into()); }
+    crate::save_import::complete(&state, &job.id, "save")
+}
+
 /// The linked-player list of the reader's Haneoka account; `None` when signed out.
 async fn linked_players(app: &AppHandle, method: &str, path: &str, body: Option<Value>) -> Result<Option<Vec<Value>>> {
     linked_players_for_owner(app, method, path, body, None).await
@@ -330,7 +390,9 @@ async fn prepare_save_import(app: &AppHandle, id: &str, action: &str) -> Result<
         return Err("save_import_obsolete".to_owned());
     }
     if cache {
-        if let Some(result) = crate::save_import::prepared(&state, id, action) { return result; }
+        if let Some(Ok(value)) = crate::save_import::prepared(&state, id, action) {
+            if value["countError"].is_null() { return Ok(value); }
+        }
     }
     let server = save.server().filter(|server| *server == job.server.as_str()).ok_or("save_import_server")?;
     let result = match action {
@@ -374,7 +436,11 @@ async fn prepare_save_import(app: &AppHandle, id: &str, action: &str) -> Result<
         _ => Err("save_import_action".to_owned()),
     };
     if cache {
-        crate::save_import::save_prepared(&state, id, action, &result);
+        if let Ok(value) = &result {
+            if value["countError"].is_null() {
+                crate::save_import::save_prepared(&state, id, action, &result);
+            }
+        }
     }
     result
 }
@@ -407,6 +473,13 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
             let owner = args["owner"].as_str().filter(|owner| !owner.is_empty() && owner.len() <= 128);
             state(app).set_preference("saveImportOwner", json!(owner));
             Ok(Value::Null)
+        }
+        "claimSaveImport" => {
+            if crate::site_origin(&window.url().map_err(|error| error.to_string())?).is_none() {
+                return Err("origin".into());
+            }
+            let owner = text(args, "owner").filter(|value| !value.is_empty() && value.len() <= 128).ok_or("owner")?;
+            Ok(json!(crate::save_import::claim(&state(app), text(args, "id").ok_or("id")?, owner)?))
         }
         "completeSaveImport" => {
             crate::save_import::complete(&state(app), text(args, "id").ok_or("id")?, text(args, "action").ok_or("action")?)?;
@@ -643,7 +716,7 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
                 &session, release, format!("DeviceLogs/{name}"), platform::game_proxy().as_ref(),
             ).await.map_err(|error| error.0.to_owned())?;
             let key = state(app).accounts.put(updated).map_err(|error| error.to_string())?.key();
-            accounts_changed(&window);
+            queue_imports(app, &window, std::slice::from_ref(&key))?;
             Ok(json!({ "key": key }))
         }
         "saveSources" => {
@@ -848,8 +921,8 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
             let session = game_log_session(app, false).await?;
             let updated = game::refresh(&save, &session, region, platform::game_proxy().as_ref())
                 .await.map_err(|e| e.0.to_owned())?;
-            state(app).accounts.put(updated).map_err(|e| e.to_string())?;
-            accounts_changed(&window);
+            let key = state(app).accounts.put(updated).map_err(|e| e.to_string())?.key();
+            queue_imports(app, &window, std::slice::from_ref(&key))?;
             Ok(Value::Null)
         }
         "exportGameAccount" => {
@@ -857,7 +930,9 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
             Ok(json!(save_file(app, &format!("haneoka-save-{}.json", save.profile_id), export::full(&save)).await?))
         }
         "deleteGameAccount" => {
-            state(app).accounts.remove(text(args, "key").ok_or("key")?).map_err(|e| e.to_string())?;
+            let key = text(args, "key").ok_or("key")?;
+            state(app).accounts.remove(key).map_err(|e| e.to_string())?;
+            crate::save_import::forget(&state(app), key)?;
             accounts_changed(&window);
             Ok(Value::Null)
         }

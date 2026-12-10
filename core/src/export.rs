@@ -31,11 +31,24 @@ const IDENTITY_FIELDS: &[&str] = &[
     "_chatRead",
 ];
 
+fn identity_field(key: &str) -> bool {
+    if IDENTITY_FIELDS.contains(&key) || matches!(key, "__proto__" | "prototype" | "constructor") {
+        return true;
+    }
+    let normalized = key.to_ascii_lowercase().replace('_', "");
+    ["password", "token", "secret", "certification", "accountid", "session", "credential",
+     "authorization", "authkey", "authcode", "cookie", "apikey", "deviceid", "friendprofile",
+     "friendinvitation", "friendid", "friendplayer", "chat", "iaptransaction", "payment",
+     "purchasehistory", "purchaserecord", "reportedplayer", "worldroom", "linkedaccount",
+     "specialfocus", "sendingrequest", "pendingapproval"]
+        .iter().any(|term| normalized.contains(term))
+}
+
 pub fn without_identity(value: &Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
             map.iter()
-                .filter(|(k, _)| !IDENTITY_FIELDS.contains(&k.as_str()))
+                .filter(|(k, _)| !identity_field(k))
                 .map(|(k, v)| (k.clone(), without_identity(v)))
                 .collect(),
         ),

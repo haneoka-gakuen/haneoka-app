@@ -81,6 +81,38 @@ pub fn jobs(state: &AppState) -> Vec<Job> {
     read_jobs(state)
 }
 
+pub fn claim(state: &AppState, id: &str, owner: &str) -> Result<bool, String> {
+    let _lock = state.pending.lock().unwrap();
+    if state.preference("saveImportOwner").as_str() != Some(owner) {
+        return Ok(false);
+    }
+    let mut jobs = read_jobs(state);
+    let Some(job) = jobs.iter_mut().find(|job| job.id == id && job.account_scoped) else {
+        return Ok(false);
+    };
+    if let Some(current) = &job.owner {
+        return Ok(current == owner);
+    }
+    job.owner = Some(owner.to_owned());
+    write(&state.config.join("save-import-jobs.json"), &jobs)?;
+    Ok(true)
+}
+
+pub fn forget(state: &AppState, key: &str) -> Result<(), String> {
+    let _lock = state.pending.lock().unwrap();
+    let (removed, remaining): (Vec<_>, Vec<_>) = read_jobs(state).into_iter().partition(|job| job.key == key);
+    if removed.is_empty() {
+        return Ok(());
+    }
+    write(&state.config.join("save-import-jobs.json"), &remaining)?;
+    for job in removed {
+        for action in &job.actions {
+            let _ = fs::remove_file(result_path(state, &job.id, action));
+        }
+    }
+    Ok(())
+}
+
 pub fn complete(state: &AppState, id: &str, action: &str) -> Result<(), String> {
     let _lock = state.pending.lock().unwrap();
     let mut jobs = read_jobs(state);
