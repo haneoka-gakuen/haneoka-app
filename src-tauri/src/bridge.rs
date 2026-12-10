@@ -435,8 +435,13 @@ async fn prepare_save_import(app: &AppHandle, id: &str, action: &str) -> Result<
         return Err("save_import_obsolete".to_owned());
     }
     if cache {
-        if let Some(Ok(value)) = crate::save_import::prepared(&state, id, action) {
-            if value["countError"].is_null() { return Ok(value); }
+        if let Some(Ok(mut value)) = crate::save_import::prepared(&state, id, action) {
+            if value["countError"].is_null() {
+                if action == "songs" {
+                    value["marks"] = Value::Object(export::song_marks(&save));
+                }
+                return Ok(value);
+            }
         }
     }
     let server = save.server().filter(|server| *server == job.server.as_str()).ok_or("save_import_server")?;
