@@ -3,16 +3,29 @@
 //! The game writes each request's headers to its daily log; the last block
 //! with a player ID and credential is the session the game is using now.
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GameLogSession {
     pub player_id: String,
     pub credential: String,
     pub client_version: String,
     pub bid: Option<String>,
+    pub device_id: Option<String>,
+    pub ios: Option<bool>,
     pub master_version: Option<String>,
     pub resource_version: Option<String>,
+}
+
+pub(crate) fn daily_log_date(path: &str) -> Option<chrono::NaiveDate> {
+    let mut parts = path.rsplit(['/', '\\']);
+    let name = parts.next()?;
+    if !parts.next()?.eq_ignore_ascii_case("DeviceLogs") || !name.get(8..)?.eq_ignore_ascii_case(".log") {
+        return None;
+    }
+    chrono::NaiveDate::parse_from_str(name.get(..8)?, "%Y%m%d").ok()
 }
 
 fn text(value: Option<&Value>, maximum: usize) -> Option<String> {
@@ -35,8 +48,13 @@ fn player_id(value: &str) -> bool {
 
 /// The last complete request block with a player identity and credential.
 pub fn latest(log: &str) -> Option<GameLogSession> {
-    let mut found: Option<GameLogSession> = None;
-    for line in log.lines() {
+    sessions(log).pop()
+}
+
+/// Collects the newest complete block for each account appearing in a log.
+pub(crate) fn sessions(log: &str) -> Vec<GameLogSession> {
+    let mut found = HashMap::<String, (usize, GameLogSession)>::new();
+    for (position, line) in log.lines().enumerate() {
         let Some(raw) = line.trim().strip_prefix("h=") else { continue };
         let Ok(Value::Object(values)) = serde_json::from_str::<Value>(raw) else { continue };
         let Some(id) = text(values.get("x-player-id"), 128).filter(|id| player_id(id)) else { continue };
@@ -45,24 +63,27 @@ pub fn latest(log: &str) -> Option<GameLogSession> {
         let bid = text(values.get("x-player-bid"), 64);
         let master = text(values.get("x-master-version"), 128);
         let resource = text(values.get("x-resource-version"), 128);
-        if let Some(previous) = found.as_mut().filter(|previous| previous.player_id == id) {
-            previous.credential = credential;
-            previous.client_version = client_version;
-            previous.bid = bid.or(previous.bid.take());
-            previous.master_version = master.or(previous.master_version.take());
-            previous.resource_version = resource.or(previous.resource_version.take());
-        } else {
-            found = Some(GameLogSession {
-                player_id: id,
-                credential,
-                client_version,
-                bid,
-                master_version: master,
-                resource_version: resource,
-            });
-        }
+        let device_id = text(values.get("x-device-id"), 128);
+        let ios = match values.get("x-platform").and_then(Value::as_str) {
+            Some(value) if value.eq_ignore_ascii_case("ios") => Some(true),
+            Some(value) if value.eq_ignore_ascii_case("android") => Some(false),
+            _ => None,
+        };
+        let previous = found.remove(&id).map(|(_, row)| row);
+        found.insert(id.clone(), (position, GameLogSession {
+            player_id: id,
+            credential,
+            client_version,
+            bid: bid.or_else(|| previous.as_ref().and_then(|row| row.bid.clone())),
+            device_id: device_id.or_else(|| previous.as_ref().and_then(|row| row.device_id.clone())),
+            ios: ios.or_else(|| previous.as_ref().and_then(|row| row.ios)),
+            master_version: master.or_else(|| previous.as_ref().and_then(|row| row.master_version.clone())),
+            resource_version: resource.or_else(|| previous.and_then(|row| row.resource_version)),
+        }));
     }
-    found
+    let mut sessions: Vec<_> = found.into_values().collect();
+    sessions.sort_unstable_by_key(|(position, _)| *position);
+    sessions.into_iter().map(|(_, session)| session).collect()
 }
 
 #[cfg(test)]

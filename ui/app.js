@@ -136,7 +136,9 @@ export function bar({ title, back, actions = "" }) {
 /** Reasons the bridge gives, as the reader reads them. */
 export function failure(error) {
   const code = String(error?.message ?? error ?? "");
-  if (code.includes("history_missing_session") || code.includes("no_session")) return t("errorMissingSession");
+  if (code.includes("history_missing_session") || code.includes("history_account_mismatch") ||
+      code.includes("game_log_empty") || code.includes("no_session")) return t("errorMissingSession");
+  if (code.includes("game_log_no_session")) return t("errorMissingSession");
   if (code.includes("history_session_expired")) return t("errorSessionExpired");
   if (code.includes("history_response_invalid")) return t("errorResponseInvalid");
   if (code.includes("history_network_error")) return t("errorNetwork");

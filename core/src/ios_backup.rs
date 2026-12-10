@@ -127,7 +127,9 @@ pub fn scan(path: &Path, password: Option<&str>, collector: &mut SaveCollector) 
         let (Ok(file_id), Ok(domain), Ok(relative)) = (row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, String>(2)) else {
             continue;
         };
-        if relative.split('/').any(|part| SKIPPED.contains(&part)) || file_id.len() < 2 {
+        let log_date = crate::device_log::daily_log_date(&relative);
+        if (log_date.is_none() && relative.split('/').any(|part| SKIPPED.contains(&part)))
+            || file_id.len() != 40 || !file_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             continue;
         }
         let stored = path.join(&file_id[..2]).join(&file_id);
@@ -147,15 +149,17 @@ pub fn scan(path: &Path, password: Option<&str>, collector: &mut SaveCollector) 
             bytes = plain;
         }
         let directory = relative.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        collector.offer(
-            &bytes,
-            &SaveCandidate {
-                source: format!("{domain}/{relative}"),
-                modified_at: meta.modified,
-                release: domains.get(&domain).copied(),
-                group: Some(format!("{domain}/{directory}")),
-            },
-        );
+        let candidate = SaveCandidate {
+            source: format!("{domain}/{relative}"),
+            modified_at: meta.modified.or_else(|| Some(log_date?.and_hms_opt(0, 0, 0)?.and_utc())),
+            release: domains.get(&domain).copied(),
+            group: Some(format!("{domain}/{directory}")),
+        };
+        if log_date.is_some() {
+            collector.offer_device_log(&bytes, &candidate, Some(true));
+        } else {
+            collector.offer(&bytes, &candidate);
+        }
     }
     Ok(count)
 }

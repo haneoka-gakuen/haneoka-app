@@ -121,10 +121,11 @@ impl FileSource<'_> {
         for index in 0..archive.len() {
             let Ok(mut entry) = archive.by_index(index) else { continue };
             let entry_name = entry.name().to_owned();
+            let log_date = crate::device_log::daily_log_date(&entry_name);
             if !entry.is_file()
                 || entry.size() == 0
                 || entry.size() as usize > MAX_FILE_BYTES
-                || entry_name.split(['/', '\\']).any(|part| SKIPPED_DIRECTORIES.contains(&part))
+                || log_date.is_none() && entry_name.split(['/', '\\']).any(|part| SKIPPED_DIRECTORIES.contains(&part))
             {
                 continue;
             }
@@ -150,7 +151,11 @@ impl FileSource<'_> {
                 release: release.or_else(|| GameRelease::from_path(&entry_name)),
                 group: Some(format!("{name}!{}", parent(&entry_name))),
             };
-            self.collector.offer(&content, &candidate);
+            if log_date.is_some() {
+                self.collector.offer_device_log(&content, &candidate, name.to_ascii_lowercase().ends_with(".imazingapp").then_some(true));
+            } else {
+                self.collector.offer(&content, &candidate);
+            }
         }
     }
 }

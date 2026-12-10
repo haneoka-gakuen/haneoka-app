@@ -15,7 +15,7 @@
       import { call, setup, t, icon, escape, bar, number, date, snackbar, emblem, site, openSite, locale, sunny, returnToSavePage, list as nameList, contentLocale } from "./app.js";
 
       import { historyHelpButton, installHistoryHelp, showReadingFailure } from "./history-help.js";
-      import { saveDetailPanels, saveTabs } from "./save-detail-tabs.js";
+      import { playerLevel, saveDetailPanels, saveTabs } from "./save-detail-tabs.js";
       import { mountScrollableTabBar, scrollableTabBar } from "./scrollable-tabs.js";
 
       await setup();
@@ -249,22 +249,6 @@
         </section>`;
       };
 
-      const currencies = () => {
-        const owned = Object.fromEntries(rows("_items").map((row) => [String(row._masterItemId), int(row._amount)]));
-        const list = ["1", "2", "3"].filter((id) => catalog?.items?.[id]);
-        if (!list.length) return "";
-        return `<section class="save-section">
-          <h2 class="section-title"><span class="section-badge">${icon("inventory_2")}</span><span class="grow">${escape(t("currencies"))}</span></h2>
-          <div class="items">${list
-            .map((id) => {
-              const item = catalog.items[id];
-              const image = catalog.asset(item.image);
-              return `<div class="item">${image ? `<img src="${escape(image)}" alt="" width="36" height="36" />` : `<span class="item__blank"></span>`}<span class="grow">${escape(text(item.name))}</span><strong>${number(owned[id] ?? 0)}</strong></div>`;
-            })
-            .join("")}</div>
-        </section>`;
-      };
-
       const events = () => {
         const played = rows("_events").filter((row) => (int(row._eventPointCount) ?? 0) > 0);
         if (!played.length) return "";
@@ -346,7 +330,7 @@
           ${tab === "overview" ? `
           <section class="surface profile">
             ${art ? `<img class="profile__art" src="${escape(art)}" alt="" decoding="async" />` : ""}
-            <div class="rank">${sunny}<div><span>RANK</span><strong>${escape(a.rank ?? "—")}</strong></div></div>
+            <div class="rank">${sunny}<div><span>RANK</span><strong>${escape(playerLevel(detail, catalog) || "—")}</strong></div></div>
             <div class="profile__meta">
               <h2>${escape(a.name || a.profileId)}</h2>
               <span class="profile__region"><img src="${emblem(detail.release, a.server)}" alt="" />${escape(a.region ?? "")}</span>
@@ -369,7 +353,7 @@
           ${cardSection("_memberCards", true, t("ownedMembers"), "person")}
           ${cardSection("_supportCards", false, t("ownedSnapshots"), "photo_library")}
           ${clears()}
-          ${currencies()}
+          ${panels.inventory(p, catalog, true)}
           ${events()}
           <section class="save-section">
             <h2 class="section-title"><span class="section-badge">${icon("public")}</span><span class="grow">${escape(t("profileLink"))}</span></h2>
@@ -419,6 +403,12 @@
 
       document.addEventListener("click", (event) => {
         const target = event.target.closest("button");
+        if (target?.hasAttribute("data-show-items")) {
+          panels.state.limits.set("save-items", (panels.state.limits.get("save-items") ?? 24) + 48);
+          render();
+          document.querySelector("[data-show-items]")?.focus({ preventScroll: true });
+          return;
+        }
         if (!target || target.disabled) return;
         if (target.dataset.pair) {
           panels.state[target.dataset.pair] = target.dataset.value;

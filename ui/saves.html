@@ -11,9 +11,11 @@
     <div id="bar"></div>
     <main class="page" id="page"></main>
     <script type="module">
-      import { call, setup, t, icon, escape, bar, date, emblem, openSite, sunny, joinNatural } from "./app.js";
+      import { call, setup, t, icon, escape, bar, date, emblem, openSite, sunny, joinNatural, site } from "./app.js";
 
       import { historyHelpButton, installHistoryHelp } from "./history-help.js";
+
+      import { playerLevel } from "./save-detail-tabs.js";
 
       await setup();
       installHistoryHelp();
@@ -30,6 +32,22 @@
         else openSite("/intl/{locale}/");
       });
 
+      const rankCatalogs = new Map();
+      function rankCatalog(server) {
+        if (!rankCatalogs.has(server)) {
+          const base = `${site()}/api/v1/servers/${server}/`;
+          rankCatalogs.set(server, fetch(`${base}release?projection=identity`, { signal: AbortSignal.timeout(15_000) })
+            .then(response => response.ok ? response.json() : null)
+            .then(async pin => {
+              if (!pin?.releaseId) return null;
+              const response = await fetch(`${base}progression?release=${encodeURIComponent(pin.releaseId)}`, { signal: AbortSignal.timeout(15_000) });
+              return response.ok && response.headers.get("x-haneoka-release-id") === pin.releaseId
+                ? { progression: await response.json() } : null;
+            }).catch(() => null));
+        }
+        return rankCatalogs.get(server);
+      }
+
       const render = async () => {
         const saves = await call("gameAccounts").catch(() => []);
         const page = document.getElementById("page");
@@ -45,8 +63,8 @@
         }
         page.innerHTML = `${heading}${saves
           .map(
-            (save) => `<a class="account-card" href="save.html?key=${encodeURIComponent(save.key)}&amp;from=saves">
-              <span class="account-card__rank">${sunny}<strong>${escape(save.rank ?? "—")}</strong></span>
+            (save, index) => `<a class="account-card" href="save.html?key=${encodeURIComponent(save.key)}&amp;from=saves">
+              <span class="account-card__rank">${sunny}<strong data-account-rank="${index}">${escape(save.rank ?? "—")}</strong></span>
               <span class="grow">
                 <span class="account-card__name"><span>${escape(save.name || save.profileId)}</span><img src="${emblem(save.release, save.server)}" alt="" width="18" height="18" /></span>
                 <span class="account-card__meta">${escape(joinNatural([save.region, `ID ${save.profileId}`]))}</span>
@@ -56,6 +74,15 @@
             </a>`,
           )
           .join("")}`;
+        const slots = page.querySelectorAll("[data-account-rank]");
+        saves.forEach((save, index) => {
+          if (save.rank || save.experience == null || !["jp", "intl"].includes(save.server)) return;
+          void rankCatalog(save.server).then(catalog => {
+            const slot = slots[index];
+            const rank = playerLevel({ account: save, player: { _exp: save.experience } }, catalog);
+            if (slot?.isConnected && rank) slot.textContent = rank;
+          });
+        });
       };
       addEventListener("pageshow", (event) => {
         if (event.persisted) void render();

@@ -13,7 +13,7 @@ const fields = {
   _decks: "saveDecks", _missionCounters: "saveMissionCounters", _exp: "saveExperience",
 };
 const collections = [
-  "_items", "_bandItems", "_unlockedCostumes", "_currentCostumes", "_stamps", "_stampFavorites",
+  "_bandItems", "_unlockedCostumes", "_currentCostumes", "_stamps", "_stampFavorites",
   "_backgrounds", "_degrees", "_playerProfileCards", "_liveLaneSkins", "_liveNoteSkins",
   "_liveNoteEffectSkins", "_liveNoteSeGroups", "_memory",
 ];
@@ -62,6 +62,32 @@ function growth(row, thresholds) {
     ? Number((exp - base) * 1000n / (next - base)) / 10 : null;
   return { exp, level, fraction };
 }
+
+export function playerLevel(detail, catalog) {
+  const thresholds = catalog?.progression?.playerRanks;
+  const steps = Array.isArray(thresholds) ? [...thresholds] : Object.values(object(thresholds));
+  const player = object(detail.player);
+  const saved = [detail.account.rank, player._playerRankUpData?._afterRank, player._playerRank, player._rank, player._level]
+    .map(key).find(Boolean);
+  steps.sort((a, b) => {
+    const first = integer(a?.exp) ?? 0n, second = integer(b?.exp) ?? 0n;
+    return first < second ? -1 : first > second ? 1 : 0;
+  });
+  return growth({ _exp: player._exp }, steps).level || saved;
+}
+
+const itemRows = (value) => {
+  const result = new Map();
+  for (const [fallback, entry] of entries(value)) {
+    const row = object(entry);
+    const id = key(row._masterItemId ?? row._masterId ?? (Array.isArray(value) ? null : fallback));
+    if (!id) continue;
+    const raw = row._amount ?? row._count ?? (entry && typeof entry === "object" ? null : entry);
+    const quantity = /^-?\d+$/.test(String(raw ?? "")) ? BigInt(raw) : null;
+    if (quantity !== null || !result.has(id)) result.set(id, quantity);
+  }
+  return [...result];
+};
 
 const heading = (label, glyph, count) => `<h2 class="section-title">
   <span class="section-badge">${icon(glyph)}</span><span>${escape(label)}</span>
@@ -202,6 +228,23 @@ export function saveDetailPanels(text) {
     return present.length ? present.map((key) => field(fieldName(key), player[key], `player/${key}`)).join("") : empty();
   }
 
+  const walletTypes = new Set(["FreeHC", "PaidHC", "SC"]);
+  function inventory(player, catalog, overview = false) {
+    const list = itemRows(player._items).filter(([id]) => !overview || walletTypes.has(catalog?.items?.[id]?.itemTypeName));
+    if (overview && !list.length) return "";
+    const path = "save-items";
+    const limit = overview ? list.length : state.limits.get(path) ?? 24;
+    return `<section class="surface stack">${heading(t("currencies"), "inventory_2", list.length)}
+      ${list.length ? `<div class="items">${list.slice(0, limit).map(([id, amount]) => {
+        const item = catalog?.items?.[id];
+        const image = catalog?.asset(item?.image);
+        return `<div class="item">${image ? `<img src="${escape(image)}" alt="" width="36" height="36" loading="lazy" />` : `<span class="item__blank"></span>`}
+          <span class="grow">${escape(text(item?.name ?? item?.itemName) || `#${id}`)}</span><strong>${amount?.toLocaleString(locale) ?? "—"}</strong></div>`;
+      }).join("")}</div>` : empty()}
+      ${limit < list.length ? `<button class="button button--text" type="button" data-show-items>${escape(t("viewAll"))}</button>` : ""}
+    </section>`;
+  }
+
   function render(tab, detail, catalog, metadata) {
     const player = detail.player ?? {};
     if (tab === "characters" || tab === "friendships") {
@@ -211,7 +254,10 @@ export function saveDetailPanels(text) {
     if (tab === "data") return [
       ["player", "savePlayerData"], ["settings", "settings"], ["persist", "latestLive"], ["permanent", "savePermanent"],
     ].filter(([key]) => detail[key] !== undefined && detail[key] !== null).map(([key, title]) => field(t(title), detail[key], key)).join("");
-    return fieldsPanel(tab === "collection" ? collections : records, player);
+    return tab === "collection"
+      ? inventory(player, catalog) + collections.filter(key => Object.hasOwn(player, key))
+        .map(key => field(fieldName(key), player[key], `player/${key}`)).join("")
+      : fieldsPanel(records, player);
   }
 
   function openField(element, detail) {
@@ -233,5 +279,5 @@ export function saveDetailPanels(text) {
     }
   }
 
-  return { state, render, openField };
+  return { state, render, openField, inventory };
 }

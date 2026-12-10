@@ -148,6 +148,20 @@
 
       const render = () => {
         const parts = [];
+        if (!updating) parts.push(method("gameLog", {
+          glyph: "login",
+          title: t("readHelpTitle"),
+          summary: t("readHelpSummary"),
+          steps: [t("readHelpStep1"), t("readHelpStep2"), t("readHelpStep3")].join("\n"),
+          note: t("readHelpCredentials"),
+          recommended: !updating,
+          body: `<p class="muted">${escape(t(platform === "ios" ? "readHelpApple" : "readHelpAndroid"))}</p>
+            ${platform === "ios" ? "" : "<code>Android/data/com.bilibili.sirius.official/files/DeviceLogs</code>"}`,
+          actions: [
+            ...(sources.includes("adb") || sources.includes("shizuku") ? [action("game-log-auto", t("readGameLogAutomatic"), "filled", "download")] : []),
+            action("game-log-files", t("readGameLogFiles"), "tonal", "upload_file"),
+          ],
+        }));
         if (sources.includes("shizuku"))
           parts.push(
             method("shizuku", {
@@ -278,6 +292,13 @@
           return run(async () => done(await call("iosBackupRead", { path: backup.path })));
         }
         switch (target.dataset.action) {
+          case "game-log-auto":
+          case "game-log-files":
+            return run(async () => {
+              const source = target.dataset.action === "game-log-files" ? "files" : platform === "android" ? "shizuku" : "adb";
+              const result = await call("gameLogImport", { source });
+              if (result?.key) done({ keys: [result.key] });
+            });
           case "shizuku":
             return run(async () => {
               let current = (await call("deviceStatus")).status;

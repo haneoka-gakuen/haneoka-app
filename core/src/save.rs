@@ -186,7 +186,15 @@ impl GameSave {
     }
 
     pub fn player_rank(&self) -> Option<i64> {
-        integer(self.player()?.get("_playerRankUpData")?.get("_afterRank")?)
+        let player = self.player()?;
+        [
+            player.get("_playerRankUpData").and_then(|rank| rank.get("_afterRank")),
+            player.get("_playerRank"), player.get("_rank"), player.get("_level"),
+        ].into_iter().flatten().find_map(|value| integer(value).filter(|rank| *rank > 0))
+    }
+
+    pub fn session_player_id(&self) -> Option<&str> {
+        self.documents.get(&DocumentKind::Persist)?.data.get("_certification")?.get("_playerId")?.as_str()
     }
 }
 
@@ -220,6 +228,7 @@ pub struct SaveCollector {
     profiles_of_group: HashMap<Group, HashSet<String>>,
     documents: HashMap<(Group, DocumentKind), SaveDocument>,
     pub unreadable: usize,
+    device_logs: HashMap<String, (Option<DateTime<Utc>>, String, crate::device_log::GameLogSession)>,
 }
 
 impl SaveCollector {
@@ -229,10 +238,33 @@ impl SaveCollector {
 
     /// Returns true when the bytes were a save document.
     pub fn offer(&mut self, bytes: &[u8], candidate: &SaveCandidate) -> bool {
+        if candidate.source.get(candidate.source.len().saturating_sub(4)..).is_some_and(|suffix| suffix.eq_ignore_ascii_case(".log")) {
+            return self.offer_device_log(bytes, candidate, None);
+        }
         match codec::decode(bytes) {
             Some(data) => self.offer_json(data, candidate),
             None => false,
         }
+    }
+
+    pub(crate) fn offer_device_log(&mut self, bytes: &[u8], candidate: &SaveCandidate, ios: Option<bool>) -> bool {
+        let logs = crate::device_log::sessions(&String::from_utf8_lossy(bytes));
+        let found = !logs.is_empty();
+        for mut log in logs {
+            log.ios = log.ios.or(ios);
+            let order = (candidate.modified_at, candidate.source.as_str());
+            if self.device_logs.get(&log.player_id).is_none_or(|old| order >= (old.0, old.1.as_str())) {
+                self.device_logs.insert(log.player_id.clone(), (candidate.modified_at, candidate.source.clone(), log));
+            }
+        }
+        found
+    }
+
+    /// Newest session last. These records belong to the importer, not to persisted saves.
+    pub fn take_device_logs(&mut self) -> Vec<crate::device_log::GameLogSession> {
+        let mut logs: Vec<_> = std::mem::take(&mut self.device_logs).into_values().collect();
+        logs.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        logs.into_iter().map(|(_, _, log)| log).collect()
     }
 
     /// A decoded JSON document: a game document, or a Haneoka export that

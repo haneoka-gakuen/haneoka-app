@@ -67,6 +67,8 @@ pub struct Session {
     credential: String,
     device_id: Option<String>,
     bid: Option<String>,
+    client_version: String,
+    ios: Option<bool>,
 }
 
 impl Session {
@@ -81,12 +83,36 @@ impl Session {
         out
     }
 
+    /// Restores the selected account's own session from its local Persist document.
+    pub fn from_save(save: &GameSave) -> Option<Self> {
+        let saved = save.documents.get(&DocumentKind::Persist)?.data.get("_certification")?;
+        let player_id = save.session_player_id()?;
+        let credential = saved.get("_authorizationKey")?.as_str()?;
+        let token = |value: &str, max| !value.is_empty() && value.len() <= max
+            && value.bytes().all(|byte| (33..=126).contains(&byte));
+        if !token(player_id, 128) || !token(credential, 512) { return None; }
+        Some(Self {
+            player_id: player_id.to_owned(),
+            credential: credential.to_owned(),
+            device_id: saved.get("_deviceId").and_then(Value::as_str).filter(|value| token(value, 128)).map(str::to_owned),
+            bid: None,
+            client_version: String::new(),
+            ios: save.source.starts_with("AppDomain-").then_some(true),
+        })
+    }
+
+    pub fn uses_same_credentials(&self, other: &Self) -> bool {
+        self.player_id == other.player_id && self.credential == other.credential && self.device_id == other.device_id
+    }
+
     pub fn from_log(log: &crate::device_log::GameLogSession) -> Self {
         Self {
             player_id: log.player_id.clone(),
             credential: log.credential.clone(),
-            device_id: None,
+            device_id: log.device_id.clone(),
             bid: log.bid.clone(),
+            client_version: log.client_version.clone(),
+            ios: log.ios,
         }
     }
 }
@@ -355,8 +381,8 @@ const DEADLINE: u32 = 4;
 const CANCELLED: u32 = 1;
 const DATA_LOSS: u32 = 15;
 
-fn versions() -> &'static Mutex<HashMap<Region, String>> {
-    static VERSIONS: OnceLock<Mutex<HashMap<Region, String>>> = OnceLock::new();
+fn versions() -> &'static Mutex<HashMap<(Region, bool), String>> {
+    static VERSIONS: OnceLock<Mutex<HashMap<(Region, bool), String>>> = OnceLock::new();
     VERSIONS.get_or_init(Default::default)
 }
 
@@ -365,23 +391,23 @@ fn version_valid(version: &str) -> bool {
     version.len() <= 32 && (2..=5).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn base_metadata(region: Region, version: &str) -> Vec<(&'static str, String)> {
+fn base_metadata(region: Region, version: &str, ios: bool) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if region == Region::Jp {
-        out.push(("x-platform", if cfg!(target_os = "ios") { "iOS" } else { "Android" }.to_owned()));
+        out.push(("x-platform", if ios { "iOS" } else { "Android" }.to_owned()));
     }
     out.push(("x-client-version", version.to_owned()));
     out
 }
 
-async fn discover(region: Region, proxy: Option<&Proxy>) -> Result<String, GameError> {
+async fn discover(region: Region, ios: bool, proxy: Option<&Proxy>) -> Result<String, GameError> {
     let method = if region == Region::Jp {
         "app.announcement.AnnouncementService/GetList"
     } else {
         "app.masterdata.MasterdataService/Version"
     };
     for attempt in 0..2 {
-        let response = unary(region, method, &base_metadata(region, "0.0.0"), Duration::from_secs(10), proxy).await;
+        let response = unary(region, method, &base_metadata(region, "0.0.0", ios), Duration::from_secs(10), proxy).await;
         let response = match response {
             Ok(response) => response,
             Err(_) if attempt == 0 => continue,
@@ -391,7 +417,7 @@ async fn discover(region: Region, proxy: Option<&Proxy>) -> Result<String, GameE
             return Err(GameError("history_service_unavailable"));
         }
         if let Some(version) = response.metadata.get("x-client-recommended-version").filter(|v| version_valid(v)) {
-            versions().lock().unwrap().insert(region, version.clone());
+            versions().lock().unwrap().insert((region, ios), version.clone());
             return Ok(version.clone());
         }
         match response.status {
@@ -405,20 +431,25 @@ async fn discover(region: Region, proxy: Option<&Proxy>) -> Result<String, GameE
 }
 
 async fn authenticated(session: &Session, region: Region, method: &str, proxy: Option<&Proxy>) -> Result<(Vec<u8>, String), GameError> {
-    let cached = versions().lock().unwrap().get(&region).cloned();
+    let ios = session.ios.unwrap_or(cfg!(target_os = "ios"));
+    let cached = versions().lock().unwrap().get(&(region, ios)).cloned();
     let mut version = match cached {
         Some(version) => version,
-        None => discover(region, proxy).await?,
+        None => match discover(region, ios, proxy).await {
+            Ok(version) => version,
+            Err(_) if version_valid(&session.client_version) => session.client_version.clone(),
+            Err(error) => return Err(error),
+        },
     };
     for attempt in 0..2 {
-        let mut metadata = base_metadata(region, &version);
+        let mut metadata = base_metadata(region, &version, ios);
         metadata.extend(session.metadata());
         let response = unary(region, method, &metadata, Duration::from_secs(25), proxy).await?;
         match response.status {
             Some(0) => return Ok((response.body, version)),
             _ if attempt == 0 && response.message == "client update required" => {
-                versions().lock().unwrap().remove(&region);
-                version = discover(region, proxy).await?;
+                versions().lock().unwrap().remove(&(region, ios));
+                version = discover(region, ios, proxy).await?;
             }
             _ if response.status == Some(UNAUTHENTICATED) || response.message == "authentication failed" => {
                 return Err(GameError("history_session_expired"))
@@ -566,6 +597,8 @@ pub async fn read_history(
     proxy: Option<&Proxy>,
 ) -> Result<(String, String), GameError> {
     let key = history_key(save).ok_or(GameError("history_missing_session"))?;
+    let response = read_player_data_in(session, region, proxy).await?;
+    require_save_profile(player_data(&response)?, save)?;
     let (bytes, version) = authenticated(session, region, "app.gacha.GachaService/History", proxy).await?;
     let portable = sha(&format!("{}:{key}", region.id()));
     let snapshot = decode_history(&bytes, region.id(), &version, Some(&portable))?;
@@ -618,13 +651,29 @@ async fn read_player_data_in(session: &Session, region: Region, proxy: Option<&P
     Ok(bytes)
 }
 
+fn require_save_profile(player: &[u8], save: &GameSave) -> Result<(), GameError> {
+    let mut reader = Reader::new(player);
+    while let Some((number, field)) = reader.next()? {
+        let (34, Field::Bytes(profile)) = (number, field) else { continue };
+        let mut reader = Reader::new(profile);
+        while let Some((number, field)) = reader.next()? {
+            let (6, Field::Varint(id)) = (number, field) else { continue };
+            return if id.to_string() == save.profile_id { Ok(()) } else { Err(GameError("history_account_mismatch")) };
+        }
+    }
+    Err(GameError("player_data_unrecognized"))
+}
+
 pub async fn read_tgw_points(
+    save: &GameSave,
     session: &Session,
     region: Region,
     proxy: Option<&Proxy>,
 ) -> Result<Option<u32>, GameError> {
     let response = read_player_data_in(session, region, proxy).await?;
-    Ok(tgw_points(player_data(&response)?)?)
+    let player = player_data(&response)?;
+    require_save_profile(player, save)?;
+    Ok(tgw_points(player)?)
 }
 
 const TGW_POINTS_KEY: &str = "haneokaTgwPoints";
@@ -644,8 +693,15 @@ fn decode_player(player: &[u8]) -> Result<Map<String, Value>, FormatError> {
     out.insert("_items".into(), json!([]));
     let mut scores: std::collections::BTreeMap<i64, Map<String, Value>> = std::collections::BTreeMap::new();
     let mut records = 0;
+    let (mut player_exp, mut profile_exp) = (None, None);
     let mut reader = Reader::new(player);
     while let Some((number, field)) = reader.next()? {
+        if number == 9 {
+            if let Field::Varint(exp) = field {
+                player_exp = i32::try_from(exp).ok();
+            }
+            continue;
+        }
         let Field::Bytes(value) = field else { continue };
         if number == 1 {
             records += 1;
@@ -714,12 +770,12 @@ fn decode_player(player: &[u8]) -> Result<Map<String, Value>, FormatError> {
         }
         if number == 34 {
             let mut profile = Reader::new(value);
-            let (mut profile_id, mut text_id, mut name, mut rank_exp, mut favorite) = (0u64, String::new(), String::new(), 0u64, 0u64);
+            let (mut profile_id, mut text_id, mut name, mut favorite) = (0u64, String::new(), String::new(), 0u64);
             while let Some((field, value)) = profile.next()? {
                 match (field, value) {
                     (1, Field::Bytes(v)) => text_id = String::from_utf8_lossy(v).into_owned(),
                     (2, Field::Bytes(v)) => name = String::from_utf8_lossy(v).into_owned(),
-                    (3, Field::Varint(v)) => rank_exp = v,
+                    (3, Field::Varint(v)) => profile_exp = i32::try_from(v).ok(),
                     (6, Field::Varint(v)) => profile_id = v,
                     (7, Field::Varint(v)) => favorite = v,
                     _ => {}
@@ -732,7 +788,7 @@ fn decode_player(player: &[u8]) -> Result<Map<String, Value>, FormatError> {
             if !name.is_empty() {
                 out.insert("_name".into(), json!(name));
             }
-            out.insert("_exp".into(), json!(rank_exp as i64));
+
             out.insert("_favoriteMemberCardId".into(), json!(favorite as i64));
             continue;
         }
@@ -766,6 +822,9 @@ fn decode_player(player: &[u8]) -> Result<Map<String, Value>, FormatError> {
         }
         out.get_mut(*key).unwrap().as_array_mut().unwrap().push(Value::Object(row));
     }
+    if let Some(exp) = player_exp.or(profile_exp) {
+        out.insert("_exp".into(), json!(exp));
+    }
     out.insert("_liveMusicResults".into(), Value::Array(scores.into_values().map(Value::Object).collect()));
     // An omitted friendship list does not replace progress in the local save.
     if out["_characterFriendships"].as_array().is_some_and(Vec::is_empty) {
@@ -783,11 +842,13 @@ fn ids(rows: Option<&Value>) -> std::collections::HashSet<String> {
 /// GetPlayerDataResponse.playerData (1) → PlayerData.playerMissionData (24)
 /// → PlayerMissionData.missionCounters (1).
 pub async fn read_mission_counters(
+    save: &GameSave,
     session: &Session,
     region: Region,
     proxy: Option<&Proxy>,
 ) -> Result<Vec<Value>, GameError> {
     let bytes = read_player_data_in(session, region, proxy).await?;
+    require_save_profile(player_data(&bytes)?, save)?;
     let mut counters = Vec::new();
     let mut response = Reader::new(&bytes);
     while let Some((field, value)) = response.next()? {
@@ -828,6 +889,7 @@ pub async fn refresh(
 ) -> Result<GameSave, GameError> {
     let response = read_player_data_in(session, region, proxy).await?;
     let observed = player_data(&response)?;
+    require_save_profile(observed, save)?;
     let fresh = decode_player(observed)?;
     let player = save.player().cloned().unwrap_or_default();
     for key in ["_memberCards", "_supportCards"] {
@@ -842,6 +904,9 @@ pub async fn refresh(
     let mut updated = save.clone();
     let mut cache = save.documents.get(&DocumentKind::Cache).map(|d| d.data.clone()).unwrap_or_default();
     let mut next = player;
+    if fresh.get("_exp").is_some_and(|exp| next.get("_exp") != Some(exp)) {
+        for field in ["_playerRankUpData", "_playerRank", "_rank"] { next.remove(field); }
+    }
     for (key, value) in fresh {
         next.insert(key, value);
     }
@@ -915,5 +980,5 @@ pub async fn import_account(
 
 /// The client version the region's server recommends now.
 pub async fn client_version(region: Region, proxy: Option<&Proxy>) -> Result<String, GameError> {
-    discover(region, proxy).await
+    discover(region, cfg!(target_os = "ios"), proxy).await
 }
