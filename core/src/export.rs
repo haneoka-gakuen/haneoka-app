@@ -126,10 +126,11 @@ pub fn team_package(save: &GameSave) -> String {
 pub fn song_marks(save: &GameSave) -> Map<String, Value> {
     let mut marks = Map::new();
     for row in save.rows("_liveMusicResults") {
-        let Some(song) = row.get("_mLiveMusicId") else { continue };
-        let song = match song {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
+        let Some(song) = ["_mLiveMusicId", "_masterMusicId"]
+            .into_iter()
+            .find_map(|key| row.get(key).and_then(integer).filter(|&id| id > 0))
+        else {
+            continue;
         };
         for (index, name) in ["easy", "normal", "hard", "expert"].iter().enumerate() {
             let status = row.get(&format!("_{name}ClearedStatus")).and_then(integer).unwrap_or(0);
