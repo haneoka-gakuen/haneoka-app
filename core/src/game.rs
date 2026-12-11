@@ -380,34 +380,44 @@ const UNAVAILABLE: u32 = 14;
 const DEADLINE: u32 = 4;
 const CANCELLED: u32 = 1;
 const DATA_LOSS: u32 = 15;
+const MASTER_VERSION_RPC: &str = "app.masterdata.MasterdataService/Version";
+const JP_STORE_VERSION: &str = "https://itunes.apple.com/lookup?id=6771716739&country=JP";
 
 fn versions() -> &'static Mutex<HashMap<(Region, bool), String>> {
     static VERSIONS: OnceLock<Mutex<HashMap<(Region, bool), String>>> = OnceLock::new();
     VERSIONS.get_or_init(Default::default)
 }
 
-fn version_valid(version: &str) -> bool {
-    let parts: Vec<&str> = version.split('.').collect();
-    version.len() <= 32 && (2..=5).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+fn version_key(version: &str) -> Option<[u32; 5]> {
+    if version.len() > 32 || !version.contains('.') {
+        return None;
+    }
+    let mut key = [0; 5];
+    for (index, part) in version.split('.').enumerate() {
+        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *key.get_mut(index)? = part.parse().ok()?;
+    }
+    Some(key)
 }
 
-fn base_metadata(region: Region, version: &str, ios: bool) -> Vec<(&'static str, String)> {
+fn base_metadata(region: Region, version: Option<&str>, ios: bool) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if region == Region::Jp {
         out.push(("x-platform", if ios { "iOS" } else { "Android" }.to_owned()));
     }
-    out.push(("x-client-version", version.to_owned()));
+    if let Some(version) = version {
+        out.push(("x-client-version", version.to_owned()));
+    }
     out
 }
 
-async fn discover(region: Region, ios: bool, proxy: Option<&Proxy>) -> Result<String, GameError> {
-    let method = if region == Region::Jp {
-        "app.announcement.AnnouncementService/GetList"
-    } else {
-        "app.masterdata.MasterdataService/Version"
-    };
+async fn master_version(
+    region: Region, version: Option<&str>, ios: bool, proxy: Option<&Proxy>,
+) -> Result<Response, GameError> {
     for attempt in 0..2 {
-        let response = unary(region, method, &base_metadata(region, "0.0.0", ios), Duration::from_secs(10), proxy).await;
+        let response = unary(region, MASTER_VERSION_RPC, &base_metadata(region, version, ios), Duration::from_secs(10), proxy).await;
         let response = match response {
             Ok(response) => response,
             Err(_) if attempt == 0 => continue,
@@ -416,40 +426,126 @@ async fn discover(region: Region, ios: bool, proxy: Option<&Proxy>) -> Result<St
         if matches!(response.status, Some(PERMISSION_DENIED | UNAUTHENTICATED)) || response.message == "authentication failed" {
             return Err(GameError("history_service_unavailable"));
         }
-        if let Some(version) = response.metadata.get("x-client-recommended-version").filter(|v| version_valid(v)) {
-            versions().lock().unwrap().insert((region, ios), version.clone());
-            return Ok(version.clone());
-        }
         match response.status {
             Some(UNAVAILABLE) if attempt == 0 => continue,
             Some(UNAVAILABLE | DEADLINE | CANCELLED) => return Err(GameError("history_network_error")),
             Some(DATA_LOSS) => return Err(GameError("history_response_invalid")),
-            _ => return Err(GameError("history_version_unavailable")),
+            _ => return Ok(response),
         }
     }
     Err(GameError("history_version_unavailable"))
 }
 
+fn jp_client_from_master(body: &[u8]) -> Option<String> {
+    let mut reader = Reader::new(body);
+    while let Some((field, value)) = reader.next().ok()? {
+        if let (1, Field::Bytes(path)) = (field, value) {
+            let generation = std::str::from_utf8(path).ok()?.split('/').next()?;
+            if generation.split('.').count() >= 3 && version_key(generation).is_some() {
+                return Some(generation.split('.').take(3).collect::<Vec<_>>().join("."));
+            }
+        }
+    }
+    None
+}
+
+async fn jp_store_client_version() -> Option<String> {
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(4), crate::http::request("GET", JP_STORE_VERSION, &[], None, 64 * 1024),
+    ).await.ok()?.ok()?;
+    if status != 200 {
+        return None;
+    }
+    let data: Value = serde_json::from_slice(&body).ok()?;
+    let app = data["results"].as_array()?.iter()
+        .find(|app| app["bundleId"].as_str() == Some(GameRelease::Jp.package_id()))?;
+    let version = app["version"].as_str()?;
+    version_key(version)?;
+    Some(version.to_owned())
+}
+
+async fn jp_master_version(version: Option<&str>, ios: bool, proxy: Option<&Proxy>) -> Result<Response, GameError> {
+    tokio::time::timeout(Duration::from_secs(5), master_version(Region::Jp, version, ios, proxy))
+        .await.map_err(|_| GameError("history_network_error"))?
+}
+
+async fn verify_jp_client(version: String, ios: bool, proxy: Option<&Proxy>) -> Result<String, GameError> {
+    if jp_master_version(Some(&version), ios, proxy).await?.status == Some(0) {
+        Ok(version)
+    } else {
+        Err(GameError("history_version_unavailable"))
+    }
+}
+
+async fn discover_jp(ios: bool, proxy: Option<&Proxy>, rejected: Option<&str>) -> Result<String, GameError> {
+    let master = jp_master_version(None, ios, proxy).await;
+    let rejected = rejected.and_then(version_key);
+    let candidate = master.as_ref().ok().and_then(|response| jp_client_from_master(&response.body))
+        .filter(|version| version_key(version) != rejected);
+    let mut failure = master.err().unwrap_or(GameError("history_version_unavailable"));
+    // The Master generation can differ from the store version during an update.
+    // The JP API must accept whichever candidate we use for this platform.
+    if let Some(version) = &candidate {
+        match verify_jp_client(version.clone(), ios, proxy).await {
+            Ok(version) => return Ok(version),
+            Err(error) => failure = error,
+        }
+    }
+    if let Some(version) = jp_store_client_version().await {
+        let key = version_key(&version);
+        if key != rejected && key != candidate.as_deref().and_then(version_key) {
+            return verify_jp_client(version, ios, proxy).await;
+        }
+    }
+    Err(failure)
+}
+
+async fn discover(region: Region, ios: bool, proxy: Option<&Proxy>, rejected: Option<&str>) -> Result<String, GameError> {
+    if region == Region::Jp {
+        return discover_jp(ios, proxy, rejected).await;
+    }
+    let response = master_version(region, Some("0.0.0"), ios, proxy).await?;
+    let rejected = rejected.and_then(version_key);
+    response.metadata.get("x-client-recommended-version")
+        .filter(|version| version_key(version).is_some_and(|key| Some(key) != rejected))
+        .cloned().ok_or(GameError("history_version_unavailable"))
+}
+
 async fn authenticated(session: &Session, region: Region, method: &str, proxy: Option<&Proxy>) -> Result<(Vec<u8>, String), GameError> {
     let ios = session.ios.unwrap_or(cfg!(target_os = "ios"));
-    let cached = versions().lock().unwrap().get(&(region, ios)).cloned();
+    let logged_version = version_key(&session.client_version);
+    let cached = versions().lock().unwrap().get(&(region, ios))
+        .filter(|cached| version_key(cached) >= logged_version).cloned();
     let mut version = match cached {
         Some(version) => version,
-        None => match discover(region, ios, proxy).await {
-            Ok(version) => version,
-            Err(_) if version_valid(&session.client_version) => session.client_version.clone(),
-            Err(error) => return Err(error),
-        },
+        None if logged_version.is_some() => session.client_version.clone(),
+        None => discover(region, ios, proxy, None).await?,
     };
     for attempt in 0..2 {
-        let mut metadata = base_metadata(region, &version, ios);
+        let mut metadata = base_metadata(region, Some(&version), ios);
         metadata.extend(session.metadata());
         let response = unary(region, method, &metadata, Duration::from_secs(25), proxy).await?;
         match response.status {
-            Some(0) => return Ok((response.body, version)),
-            _ if attempt == 0 && response.message == "client update required" => {
-                versions().lock().unwrap().remove(&(region, ios));
-                version = discover(region, ios, proxy).await?;
+            Some(0) => {
+                versions().lock().unwrap().insert((region, ios), version.clone());
+                return Ok((response.body, version));
+            }
+            _ if response.message == "client update required" => {
+                let rejected = version_key(&version);
+                let replacement = {
+                    let mut cached = versions().lock().unwrap();
+                    if cached.get(&(region, ios)).is_some_and(|known| version_key(known) == rejected) {
+                        cached.remove(&(region, ios));
+                    }
+                    cached.get(&(region, ios)).cloned()
+                };
+                if attempt != 0 {
+                    return Err(GameError("history_version_unavailable"));
+                }
+                version = match replacement {
+                    Some(current) => current,
+                    None => discover(region, ios, proxy, Some(&version)).await?,
+                };
             }
             _ if response.status == Some(UNAUTHENTICATED) || response.message == "authentication failed" => {
                 return Err(GameError("history_session_expired"))
@@ -978,7 +1074,7 @@ pub async fn import_account(
     Err(last)
 }
 
-/// The client version the region's server recommends now.
+/// The current client version discovered from the region's public version API.
 pub async fn client_version(region: Region, proxy: Option<&Proxy>) -> Result<String, GameError> {
-    discover(region, cfg!(target_os = "ios"), proxy).await
+    discover(region, cfg!(target_os = "ios"), proxy, None).await
 }
