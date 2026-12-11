@@ -1246,37 +1246,38 @@ dialog h2 {
   color: var(--md-sys-color-error);
   font-weight: 500;
 }
-.method__steps summary {
+.method__steps {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.method__trigger {
   display: flex;
   align-items: center;
   justify-content: space-between;
   min-height: 48px;
-  margin-left: 58px;
-  font-size: 14px;
-  font-weight: 500;
-  cursor: pointer;
-  list-style: none;
+  text-align: start;
 }
-.method__steps summary::-webkit-details-marker {
-  display: none;
+.method__panel {
+  padding: 4px 12px 8px;
 }
-.method__steps[open] summary .icon {
+.method__trigger[aria-expanded="true"] .icon {
   transform: rotate(180deg);
 }
-.method__steps ol {
+.method__list {
   display: grid;
   gap: 8px;
-  margin: 0 0 8px 58px;
+  margin: 0;
   padding: 0;
   list-style: none;
   font-size: 14px;
   line-height: 20px;
 }
-.method__steps li {
+.method__list li {
   display: flex;
   gap: 10px;
 }
-.method__steps li > span {
+.method__list li > span {
   display: grid;
   place-items: center;
   width: 22px;
@@ -1287,9 +1288,37 @@ dialog h2 {
   font-size: 11px;
   font-weight: 500;
 }
-.method__steps > .muted {
-  margin: 0 0 8px 58px;
-  font-size: 12px;
+.game-import-guide,
+.game-import-guide section {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.game-import-guide {
+  gap: 14px;
+}
+.game-import-guide :is(h3, p, ol) {
+  margin: 0;
+}
+.game-import-guide h3 {
+  font-size: 14px;
+  font-weight: 600;
+}
+.game-import-guide ol {
+  padding-inline-start: 1.5em;
+}
+.game-import-guide li + li {
+  margin-block-start: 6px;
+}
+.game-import-guide code {
+  display: block;
+  margin-block-start: 4px;
+  padding: 6px 10px;
+  color: var(--md-sys-color-on-surface-variant);
+  background: var(--md-sys-color-surface-container-high);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+  text-align: start;
 }
 .method__actions {
   display: flex;

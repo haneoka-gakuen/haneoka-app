@@ -13,7 +13,7 @@
     <script type="module">
       import { call, setup, t, icon, escape, bar, snackbar, RELEASES, date, info, returnToSavePage, site, locale, joinNatural, list as nameList } from "./app.js";
 
-      import { showReadingFailure } from "./history-help.js";
+      import { renderHistoryGuide, showReadingFailure } from "./history-help.js";
 
       await setup();
       const query = new URLSearchParams(location.search);
@@ -34,11 +34,11 @@
         actions: `<button class="icon-button" type="button" data-import-help aria-label="${escape(t("methodsTitle"))}">${icon("help")}</button>`,
       });
       header.querySelector("[data-import-help]").addEventListener("click", () => {
-        const steps = document.querySelector("details[data-steps]");
-        if (!steps) return;
-        steps.open = true;
-        steps.querySelector("summary")?.focus({ preventScroll: true });
-        steps.scrollIntoView({ block: "nearest" });
+        const trigger = document.querySelector("[data-disclosure]");
+        if (!trigger) return;
+        if (trigger.getAttribute("aria-expanded") === "false") trigger.click();
+        trigger.focus({ preventScroll: true });
+        trigger.scrollIntoView({ block: "nearest" });
       });
       header.querySelector("a").addEventListener("click", (event) => {
         event.preventDefault();
@@ -59,8 +59,19 @@
       const canPickFolder = sources.includes("folder");
       const folderPrimary = platform === "android" && canPickFolder;
 
+      const disclosure = (id, label, content) => {
+        const expanded = open.has(id);
+        return `<div class="method__steps">
+          <button type="button" class="button button--tonal method__trigger" data-disclosure="${id}" id="${id}-trigger"
+            aria-expanded="${expanded}" aria-controls="${id}-panel">${escape(label)}${icon("expand_more")}</button>
+          <section id="${id}-panel" class="method__panel" aria-labelledby="${id}-trigger" ${expanded ? "" : "hidden"}>
+            ${content}
+          </section>
+        </div>`;
+      };
+
       /** One way to reach the save: what it is, what it needs, its steps and its buttons. */
-      const method = (id, { glyph, title, summary, steps, recommended = false, status = null, note = null, body = "", actions = [] }) => `
+      const method = (id, { glyph, title, summary, steps, guide, recommended = false, status = null, body = "", actions = [] }) => `
         <section class="method ${recommended ? "method--recommended" : ""}">
           <div class="method__head">
             <span class="method__icon">${icon(glyph)}</span>
@@ -70,11 +81,8 @@
               ${status ? `<p class="method__status">${icon("error", "icon--small")}${escape(status)}</p>` : ""}
             </div>
           </div>
-          <details class="method__steps" data-steps="${id}" ${open.has(id) ? "open" : ""}>
-            <summary>${escape(t("stepsShow"))}${icon("expand_more")}</summary>
-            <ol>${steps.split("\n").map((line, index) => `<li><span>${index + 1}</span>${escape(line)}</li>`).join("")}</ol>
-            ${note ? `<p class="muted">${escape(note)}</p>` : ""}
-          </details>
+          ${disclosure(id, t("stepsShow"), guide ??
+            `<ol class="method__list">${steps.split("\n").map((line, index) => `<li><span aria-hidden="true">${index + 1}</span>${escape(line)}</li>`).join("")}</ol>`)}
           ${body}
           <div class="method__actions">${actions.join("")}</div>
         </section>`;
@@ -109,14 +117,14 @@
               : `<p class="muted">${escape(t("noDevices"))}</p>`;
         return `${list}
           <div class="cluster"><button class="button button--tonal" type="button" data-action="devices" ${busy ? "disabled" : ""}>${icon("refresh")}${escape(devices === null ? t("devices") : t("refresh"))}</button></div>
-          <details><summary class="button button--text">${escape(t("pairWireless"))}</summary>
-            <form class="form" data-form="pair" style="margin-top:12px">
+          ${disclosure("wireless", t("pairWireless"), `
+            <form class="form" data-form="pair">
               <label class="field">${escape(t("pairAddress"))}<input name="pair" autocomplete="off" inputmode="url" /></label>
               <label class="field">${escape(t("pairCode"))}<input name="code" autocomplete="one-time-code" inputmode="numeric" /></label>
               <label class="field">${escape(t("connectAddress"))}<input name="connect" autocomplete="off" inputmode="url" /></label>
               <button class="button button--filled" type="submit" ${busy ? "disabled" : ""}>${escape(t("connect"))}</button>
             </form>
-          </details>`;
+          `)}`;
       };
 
       const backupBody = () => {
@@ -148,17 +156,18 @@
 
       const render = () => {
         const parts = [];
+        const canReadAutomatically = sources.includes("adb") || sources.includes("shizuku");
         if (!updating) parts.push(method("gameLog", {
           glyph: "login",
-          title: t("readHelpTitle"),
+          title: t(canReadAutomatically ? "readHelpPrepareTitle" : "readGameLogFiles"),
           summary: t("readHelpSummary"),
-          steps: [t("readHelpStep1"), t("readHelpStep2"), t("readHelpStep3")].join("\n"),
-          note: t("readHelpCredentials"),
+          guide: renderHistoryGuide({
+            showSummary: false, showAndroid: platform !== "ios",
+            showAutomatic: canReadAutomatically, showPrepareTitle: false,
+          }),
           recommended: !updating,
-          body: `<p class="muted">${escape(t(platform === "ios" ? "readHelpApple" : "readHelpAndroid"))}</p>
-            ${platform === "ios" ? "" : "<code>Android/data/com.bilibili.sirius.official/files/DeviceLogs</code>"}`,
           actions: [
-            ...(sources.includes("adb") || sources.includes("shizuku") ? [action("game-log-auto", t("readGameLogAutomatic"), "filled", "download")] : []),
+            ...(canReadAutomatically ? [action("game-log-auto", t("readGameLogAutomatic"), "filled", "download")] : []),
             action("game-log-files", t("readGameLogFiles"), "tonal", "upload_file"),
           ],
         }));
@@ -276,6 +285,15 @@
       document.getElementById("page").addEventListener("click", (event) => {
         const target = event.target.closest("button");
         if (!target || target.disabled) return;
+        if (target.dataset.disclosure) {
+          const id = target.dataset.disclosure;
+          const expanded = !open.has(id);
+          if (expanded) open.add(id);
+          else open.delete(id);
+          target.setAttribute("aria-expanded", String(expanded));
+          document.getElementById(`${id}-panel`).hidden = !expanded;
+          return;
+        }
         if (target.dataset.release) {
           release = target.dataset.release;
           render();
@@ -377,14 +395,6 @@
           });
       });
 
-      document.getElementById("page").addEventListener(
-        "toggle",
-        (event) => {
-          const steps = event.target.closest?.("[data-steps]");
-          if (steps) steps.open ? open.add(steps.dataset.steps) : open.delete(steps.dataset.steps);
-        },
-        true,
-      );
       render();
       if (sources.includes("iosBackup")) call("iosBackups", {}).then((found) => ((backups = found), render())).catch(() => {});
     </script>

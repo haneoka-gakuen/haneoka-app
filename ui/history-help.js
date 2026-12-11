@@ -2,6 +2,30 @@ import { t, icon, escape, snackbar, failure } from "./app.js";
 
 export const historyHelpButton = () => `<button class="icon-button" type="button" data-history-help aria-label="${escape(t("readHelp"))}">${icon("help")}</button>`;
 
+export function renderHistoryGuide({ showSummary = true, showAndroid = true, showAutomatic = true, showPrepareTitle = true } = {}) {
+  const text = key => escape(t(key));
+  return `<div class="game-import-guide">
+    ${showSummary ? `<p>${text("readHelpSummary")}</p>` : ""}
+    ${showAutomatic ? `<section>
+      ${showPrepareTitle ? `<h3>${text("readHelpPrepareTitle")}</h3>` : ""}
+      <ol><li>${text("readHelpStep1")}</li><li>${text("readHelpStep2")}</li><li>${text("readHelpStep3")}</li></ol>
+    </section>` : ""}
+    ${showAndroid ? `<section>
+      <h3>${text("readHelpAndroidTitle")}</h3>
+      <p>${text("readHelpAndroid")}</p>
+      <ol>
+        <li>${text("readHelpCopyStep1")}<code dir="ltr">Android/data/com.bilibili.sirius.official/files/DeviceLogs</code></li>
+        <li>${text("readHelpCopyStep2")}</li>
+        <li>${text("readHelpCopyStep3")}</li>
+      </ol>
+    </section>` : ""}
+    <section><h3>${text("readHelpAppleTitle")}</h3><p>${text("readHelpApple")}</p></section>
+    <section><h3>${text("readHelpRetryTitle")}</h3><p>${text("readHelpCredentials")}</p><p>${text("readHelpOther")}</p></section>
+    <p class="muted">${text("readHelpPrivacy")}</p>
+    <p class="muted">${text("readHelpCredit")}</p>
+  </div>`;
+}
+
 export function showHistoryHelp() {
   if (document.querySelector("[data-history-help-dialog]")) return;
   const previous = document.activeElement;
@@ -9,12 +33,7 @@ export function showHistoryHelp() {
   dialog.dataset.historyHelpDialog = "";
   dialog.setAttribute("aria-labelledby", "history-help-title");
   dialog.innerHTML = `<h2 id="history-help-title">${escape(t("readHelpTitle"))}</h2>
-    <div class="dialog__body"><p>${escape(t("readHelpSummary"))}</p>
-    <p>${escape(t("readHelpCredentials"))}</p>
-    <ol><li>${escape(t("readHelpStep1"))}</li><li>${escape(t("readHelpStep2"))}</li><li>${escape(t("readHelpStep3"))}</li></ol>
-    <p>${escape(t("readHelpAndroid"))}</p><code>Android/data/com.bilibili.sirius.official/files/DeviceLogs</code>
-    <p>${escape(t("readHelpApple"))}</p><p>${escape(t("readHelpPrivacy"))}</p><p>${escape(t("readHelpOther"))}</p>
-    <p class="muted">${escape(t("readHelpCredit"))}</p></div>
+    <div class="dialog__body">${renderHistoryGuide()}</div>
     <div class="dialog__actions"><button class="button button--text" type="button">${escape(t("close"))}</button></div>`;
   dialog.querySelector("button").addEventListener("click", () => dialog.close());
   dialog.addEventListener("close", () => { dialog.remove(); if (previous?.isConnected) previous.focus(); }, { once: true });
