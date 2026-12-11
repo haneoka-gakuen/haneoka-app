@@ -3,7 +3,7 @@
 
 use base64::Engine;
 use haneoka_core::save::{GameRelease, GameSave, SaveCollector};
-use haneoka_core::{export, game};
+use haneoka_core::{device_log, export, game};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, WebviewWindow};
@@ -138,20 +138,25 @@ async fn save_file(app: &AppHandle, name: &str, bytes: Vec<u8>) -> Result<bool> 
     Ok(true)
 }
 
-fn log_in_folder(path: &std::path::Path) -> Option<haneoka_core::device_log::GameLogSession> {
+fn log_in_folder(path: &std::path::Path) -> Option<device_log::GameLogSession> {
     let mut root = Some(path);
     for _ in 0..4 {
         let directory = root?;
         let logs = directory.join("DeviceLogs");
         if logs.is_dir() {
-            let name = std::fs::read_dir(&logs).ok()?.filter_map(|entry| entry.ok())
+            let mut names: Vec<_> = std::fs::read_dir(&logs).into_iter().flatten().filter_map(|entry| entry.ok())
                 .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+                .filter(|entry| entry.metadata().is_ok_and(|meta| meta.len() <= haneoka_core::codec::MAX_FILE_BYTES as u64))
                 .filter_map(|entry| entry.file_name().into_string().ok())
-                .filter(|name| name.len() == 12 && name.ends_with(".log"))
-                .max()?;
-            let text = std::fs::read_to_string(logs.join(name)).ok()?;
-            if let Some(log) = haneoka_core::device_log::latest(&text) {
-                return Some(log);
+                .filter(|name| name.get(..8).is_some_and(|date| date.bytes().all(|byte| byte.is_ascii_digit()))
+                    && name.get(8..) == Some(".log")).collect();
+            names.sort_unstable();
+            for name in names.into_iter().rev().take(3) {
+                if let Ok(text) = std::fs::read_to_string(logs.join(name)) {
+                    if let Some(log) = device_log::latest(&text) {
+                        return Some(log);
+                    }
+                }
             }
         }
         root = directory.parent();
@@ -160,7 +165,9 @@ fn log_in_folder(path: &std::path::Path) -> Option<haneoka_core::device_log::Gam
 }
 
 /// The newest game log from a phone, a chosen file, or the platform's own source.
-async fn read_game_log(app: &AppHandle, source: Option<&str>) -> Result<Option<(String, String, String)>> {
+async fn read_game_log(
+    app: &AppHandle, source: Option<&str>, server: Option<&str>, player_id: Option<&str>,
+) -> Result<Option<(String, String, String)>> {
     let pick = async || {
         let Some(files) = pick_files(app).await else { return Ok(None) };
         let mut files: Vec<_> = files.into_iter().map(|file| {
@@ -175,7 +182,7 @@ async fn read_game_log(app: &AppHandle, source: Option<&str>) -> Result<Option<(
             let Some((bytes, name)) = read_picked(app, file).await else { continue };
             if bytes.len() > haneoka_core::codec::MAX_FILE_BYTES { continue; }
             let text = String::from_utf8_lossy(&bytes).into_owned();
-            if haneoka_core::device_log::latest(&text).is_some() {
+            if device_log::latest_for_player(&text, player_id).is_some() {
                 return Ok(Some((text, name, String::new())));
             }
         }
@@ -186,88 +193,111 @@ async fn read_game_log(app: &AppHandle, source: Option<&str>) -> Result<Option<(
     }
     #[cfg(desktop)]
     if source != Some("shizuku") {
+        let mut failure = None;
         if let Ok(adb) = adb(app) {
             let devices = adb.devices().await.map_err(|error| error.0)?;
-            if let Some(device) = devices.into_iter().find(|device| device.state == "device") {
-                if let Some(log) = adb.latest_log(&device.serial).await.map_err(|error| error.0)? {
-                    return Ok(Some((log.text, log.name, log.release.package_id().to_owned())));
+            for device in devices.into_iter().filter(|device| device.state == "device") {
+                match adb.latest_log(&device.serial, server, player_id).await {
+                    Ok(Some(log)) => return Ok(Some((log.text, log.name, log.release.package_id().to_owned()))),
+                    Ok(None) => {}
+                    Err(error) => failure = Some(error.0),
                 }
             }
         } else if source == Some("adb") {
             return Err("adb_missing".into());
         }
         if source == Some("adb") {
-            return Ok(None);
+            return failure.map_or(Ok(None), Err);
         }
     }
     #[cfg(target_os = "android")]
     if source != Some("adb") {
-        for release in GameRelease::ALL {
-            let Ok(value) = app.device().shizuku_read_log(release.package_id()).await else { continue };
-            let (Some(name), Some(text)) = (value["name"].as_str(), value["text"].as_str()) else { continue };
-            return Ok(Some((text.to_owned(), name.to_owned(), release.package_id().to_owned())));
+        let mut failure = None;
+        for release in GameRelease::ALL.into_iter().filter(|release| server.is_none_or(|id| release.server() == id)) {
+            let mut before = None;
+            for _ in 0..3 {
+                let value = match app.device().shizuku_read_log(release.package_id(), before.as_deref()).await {
+                    Ok(value) => value,
+                    Err(error) => { failure = Some(error); break; }
+                };
+                let Some(name) = value["name"].as_str() else { break };
+                if let Some(text) = value["text"].as_str().filter(|text| device_log::latest_for_player(text, player_id).is_some()) {
+                    return Ok(Some((text.to_owned(), name.to_owned(), release.package_id().to_owned())));
+                }
+                before = Some(name.to_owned());
+            }
+        }
+        if source == Some("shizuku") {
+            return failure.map_or(Ok(None), Err);
         }
     }
     if source.is_none() {
         return pick().await;
     }
-    let _ = (app, source);
+    let _ = (app, source, server);
     Ok(None)
 }
 
-/// The latest log's session, stored in memory for later account reads.
-async fn game_log_session(app: &AppHandle, force: bool) -> Result<game::Session> {
-    if !force {
-        if let Some(session) = state(app).log_session.lock().unwrap().clone() {
-            return Ok(session);
-        }
-    }
-    let source = if cfg!(desktop) { "adb" } else { "shizuku" };
-    let Some((text, _, _)) = read_game_log(app, Some(source)).await? else {
-        return Err("game_log_empty".into());
-    };
-    let log = haneoka_core::device_log::latest(&text).ok_or("game_log_no_session")?;
-    let session = game::Session::from_log(&log);
-    *state(app).log_session.lock().unwrap() = Some(session.clone());
-    Ok(session)
+fn remember_session(app: &AppHandle, key: String, session: game::Session) {
+    state(app).verified_log_sessions.lock().unwrap().insert(key, session);
 }
 
-async fn session_for_save(app: &AppHandle, save: &GameSave, force: bool) -> Result<game::Session> {
-    if !force {
-        if let Some(session) = save.session_player_id()
-            .and_then(|id| state(app).imported_log_sessions.lock().unwrap().get(id).cloned())
-        {
-            return Ok(session);
-        }
-        if let Some(session) = game::Session::from_save(save) {
-            return Ok(session);
+async fn session_for_save(app: &AppHandle, save: &GameSave, tried: &[game::Session]) -> Result<game::Session> {
+    let state = state(app);
+    let verified = state.verified_log_sessions.lock().unwrap().get(&save.key()).cloned();
+    let player_id = verified.as_ref().map(game::Session::player_id).or_else(|| save.session_player_id());
+    let imported = player_id.and_then(|id| state.imported_log_sessions.lock().unwrap().get(id).cloned());
+    let cached = state.log_session.lock().unwrap().clone()
+        .filter(|session| Some(session.player_id()) == player_id);
+    let untried = |session: &game::Session| !tried.contains(session);
+    if let Some(session) = [verified.clone(), imported, cached, game::Session::from_save(save)]
+        .into_iter().flatten().find(untried)
+    {
+        return Ok(session);
+    }
+    let source = if cfg!(desktop) { "adb" } else { "shizuku" };
+    let (text, _, _) = read_game_log(app, Some(source), save.server(), player_id).await?.ok_or("game_log_empty")?;
+    let log = device_log::latest_for_player(&text, player_id).ok_or("game_log_no_session")?;
+    let session = game::Session::from_log(&log);
+    if untried(&session) { Ok(session) } else { Err("history_missing_session".into()) }
+}
+
+/// All account reads validate the returned profile before remembering a session.
+async fn read_account<T, F>(app: &AppHandle, save: &GameSave, read: impl Fn(game::Session) -> F) -> Result<T>
+where
+    F: std::future::Future<Output = std::result::Result<T, game::GameError>>,
+{
+    let mut tried = Vec::new();
+    let mut last = None;
+    for _ in 0..3 {
+        let session = session_for_save(app, save, &tried).await.map_err(|error| last.clone().unwrap_or(error))?;
+        match read(session.clone()).await {
+            Ok(value) => {
+                remember_session(app, save.key(), session);
+                return Ok(value);
+            }
+            Err(error) if matches!(error.0, "history_session_expired" | "history_account_mismatch") => {
+                last = Some(error.0.to_owned());
+                tried.push(session);
+            }
+            Err(error) => return Err(error.0.to_owned()),
         }
     }
-    game_log_session(app, force).await
+    Err(last.unwrap_or_else(|| "history_missing_session".into()))
 }
 
 async fn read_history_for(app: &AppHandle, save: &GameSave) -> Result<(String, String)> {
     let region = game::Region::of(save).ok_or("history_missing_session")?;
     let proxy = platform::game_proxy();
-    let first = session_for_save(app, save, false).await?;
-    let mut last = match game::read_history(save, &first, region, proxy.as_ref()).await {
-        Ok(value) => return Ok(value),
-        Err(error) if matches!(error.0, "history_session_expired" | "history_account_mismatch") => error,
-        Err(error) => return Err(error.0.to_owned()),
-    };
-    if let Some(stored) = game::Session::from_save(save).filter(|stored| !stored.uses_same_credentials(&first)) {
-        match game::read_history(save, &stored, region, proxy.as_ref()).await {
-            Ok(value) => return Ok(value),
-            Err(error) if matches!(error.0, "history_session_expired" | "history_account_mismatch") => last = error,
-            Err(error) => return Err(error.0.to_owned()),
-        }
-    }
-    if let Ok(fresh) = session_for_save(app, save, true).await {
-        if !fresh.uses_same_credentials(&first) {
-            return game::read_history(save, &fresh, region, proxy.as_ref()).await.map_err(|error| error.0.to_owned());
-        }
-    }
-    Err(last.0.to_owned())
+    let proxy = proxy.as_ref();
+    read_account(app, save, |session| async move { game::read_history(save, &session, region, proxy).await }).await
+}
+
+async fn refresh_game_save(app: &AppHandle, save: &GameSave) -> Result<GameSave> {
+    let region = game::Region::of(save).ok_or("history_missing_session")?;
+    let proxy = platform::game_proxy();
+    let proxy = proxy.as_ref();
+    read_account(app, save, |session| async move { game::refresh(save, &session, region, proxy).await }).await
 }
 
 fn release_arg(args: &Value) -> Option<GameRelease> {
@@ -280,26 +310,16 @@ fn adb(app: &AppHandle) -> Result<haneoka_core::adb::Adb> {
     haneoka_core::adb::locate(bundled.as_deref()).map(haneoka_core::adb::Adb::new).ok_or_else(|| "adb_missing".to_owned())
 }
 
-/// Reads a save's current progress from the game server with the latest
-/// device-log session; the stored save is updated. Failures keep the stored
-/// progress, and an expired session is retried once from a fresh log.
-async fn refreshed(app: &AppHandle, save: GameSave) -> (GameSave, Option<u32>) {
-    let Some(region) = game::Region::of(&save) else { return (save, None) };
-    for force in [false, true] {
-        let Ok(session) = session_for_save(app, &save, force).await else { continue };
-        match game::refresh(&save, &session, region, platform::game_proxy().as_ref()).await {
-            Ok(updated) => {
-                let points = game::saved_tgw_points(&updated);
-                return (state(app).accounts.put(updated).unwrap_or(save), points);
-            }
-            Err(error) if error.0 == "history_session_expired" && !force => continue,
-            Err(_) => break,
-        }
+/// An unavailable game session still leaves the stored team snapshot usable.
+async fn refreshed(app: &AppHandle, save: GameSave) -> GameSave {
+    match refresh_game_save(app, &save).await {
+        Ok(updated) => state(app).accounts.put(updated).unwrap_or(save),
+        Err(_) => save,
     }
-    (save, None)
 }
 
 fn box_import(save: &GameSave, points: Option<u32>) -> Value {
+    let points = points.or_else(|| game::saved_tgw_points(save));
     json!({ "server": save.server(), "key": save.key(), "text": export::team_package(save), "tgwPoints": points })
 }
 
@@ -412,11 +432,10 @@ async fn song_progress(app: &AppHandle, save: &GameSave) -> Value {
             progress["countError"] = json!("history_missing_session");
             return progress;
         };
-        match session_for_save(app, save, false).await {
-            Ok(session) => match game::read_mission_counters(save, &session, region, platform::game_proxy().as_ref()).await {
-                Ok(counters) => progress["missionCounters"] = Value::Array(counters),
-                Err(error) => progress["countError"] = json!(error.0),
-            },
+        let proxy = platform::game_proxy();
+        let proxy = proxy.as_ref();
+        match read_account(app, save, |session| async move { game::read_mission_counters(save, &session, region, proxy).await }).await {
+            Ok(counters) => progress["missionCounters"] = Value::Array(counters),
             Err(error) => progress["countError"] = json!(error),
         }
     }
@@ -447,12 +466,14 @@ async fn prepare_save_import(app: &AppHandle, id: &str, action: &str) -> Result<
     let server = save.server().filter(|server| *server == job.server.as_str()).ok_or("save_import_server")?;
     let result = match action {
         "team" => {
-            let points = match game::Region::of(&save) {
-                Some(region) => match session_for_save(app, &save, false).await {
-                    Ok(session) => game::read_tgw_points(&save, &session, region, platform::game_proxy().as_ref()).await.ok().flatten(),
-                    Err(_) => None,
-                },
-                None => None,
+            let points = match (game::saved_tgw_points(&save), game::Region::of(&save)) {
+                (None, Some(region)) => {
+                    let proxy = platform::game_proxy();
+                    let (save, proxy) = (&save, proxy.as_ref());
+                    read_account(app, save, |session| async move { game::read_tgw_points(save, &session, region, proxy).await })
+                        .await.ok().flatten()
+                }
+                (points, _) => points,
             };
             if state.accounts.find(&job.key).is_none_or(|current| current.modified_at() != save.modified_at()) {
                 return Err("save_import_obsolete".to_owned());
@@ -556,9 +577,9 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
             let Some(save) = choose(app, args, |s| server.is_none_or(|server| s.server() == Some(server)))? else {
                 return Ok(Value::Null);
             };
-            let (save, points) = refreshed(app, save).await;
+            let save = refreshed(app, save).await;
             accounts_changed(&window);
-            Ok(box_import(&save, points))
+            Ok(box_import(&save, None))
         }
         "songProgress" => {
             let server = text(args, "server");
@@ -657,8 +678,8 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
         "sendBox" => {
             let save = state(app).accounts.find(text(args, "key").ok_or("key")?).ok_or("save_not_found")?;
             let server = save.server().ok_or("save_import_server")?;
-            let (save, points) = refreshed(app, save).await;
-            state(app).pending.lock().unwrap().box_import = Some(box_import(&save, points));
+            let save = refreshed(app, save).await;
+            state(app).pending.lock().unwrap().box_import = Some(box_import(&save, None));
             Ok(json!({ "server": server }))
         }
         "sendSongProgress" => {
@@ -735,7 +756,7 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
             {
                 return Err("origin".into());
             }
-            Ok(match read_game_log(app, text(args, "source")).await? {
+            Ok(match read_game_log(app, text(args, "source"), None, None).await? {
                 Some((text, name, package)) => {
                     if let Some(log) = haneoka_core::device_log::latest(&text) {
                         *state(app).log_session.lock().unwrap() = Some(game::Session::from_log(&log));
@@ -752,11 +773,10 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
                 return Err("origin".into());
             }
             let source = text(args, "source");
-            let Some((text, name, package)) = read_game_log(app, source).await? else {
+            let Some((text, name, package)) = read_game_log(app, source, None, None).await? else {
                 return if source == Some("files") { Ok(Value::Null) } else { Err("game_log_empty".into()) };
             };
             let session = haneoka_core::device_log::latest(&text).ok_or("game_log_no_session")?;
-            *state(app).log_session.lock().unwrap() = Some(game::Session::from_log(&session));
             let release = GameRelease::from_package(&package).unwrap_or_else(|| {
                 match haneoka_core::save::region_of_profile(&session.player_id) {
                     Some("jp") => GameRelease::Jp,
@@ -767,6 +787,7 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
                 &session, release, format!("DeviceLogs/{name}"), platform::game_proxy().as_ref(),
             ).await.map_err(|error| error.0.to_owned())?;
             let key = state(app).accounts.put(updated).map_err(|error| error.to_string())?.key();
+            remember_session(app, key.clone(), game::Session::from_log(&session));
             queue_imports(app, &window, std::slice::from_ref(&key))?;
             Ok(json!({ "key": key }))
         }
@@ -837,9 +858,7 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
                 .await
                 .map_err(|e| e.to_string())?
             };
-            let result = imported(app, &window, collector)?;
-            let _ = game_log_session(app, true).await;
-            Ok(result)
+            imported(app, &window, collector)
         }
         #[cfg(desktop)]
         "adbDevices" => {
@@ -878,9 +897,7 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
             for release in releases {
                 adb.scan(serial, release, &mut collector).await.map_err(|e| e.0)?;
             }
-            let result = imported(app, &window, collector)?;
-            let _ = game_log_session(app, true).await;
-            Ok(result)
+            imported(app, &window, collector)
         }
         #[cfg(desktop)]
         "iosBackups" => {
@@ -932,7 +949,6 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
                 return Err(errors.remove(0));
             }
             result["unreadable"] = json!(result["unreadable"].as_u64().unwrap_or(0) + errors.len() as u64);
-            let _ = game_log_session(app, true).await;
             Ok(result)
         }
         "gameFolder" => {
@@ -951,16 +967,11 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
             for uri in uris {
                 batches.push(app.device().folder_read(&uri).await?);
             }
-            let result = read_batches(app, &window, batches).await?;
-            let _ = game_log_session(app, true).await;
-            Ok(result)
+            read_batches(app, &window, batches).await
         }
         "refreshGameAccount" => {
             let save = state(app).accounts.find(text(args, "key").ok_or("key")?).ok_or("save_not_found")?;
-            let region = game::Region::of(&save).ok_or("history_missing_session")?;
-            let session = session_for_save(app, &save, false).await?;
-            let updated = game::refresh(&save, &session, region, platform::game_proxy().as_ref())
-                .await.map_err(|e| e.0.to_owned())?;
+            let updated = refresh_game_save(app, &save).await?;
             let key = state(app).accounts.put(updated).map_err(|e| e.to_string())?.key();
             queue_imports(app, &window, std::slice::from_ref(&key))?;
             Ok(Value::Null)
@@ -972,6 +983,7 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, method: &str, args: &
         "deleteGameAccount" => {
             let key = text(args, "key").ok_or("key")?;
             state(app).accounts.remove(key).map_err(|e| e.to_string())?;
+            state(app).verified_log_sessions.lock().unwrap().remove(key);
             crate::save_import::forget(&state(app), key)?;
             accounts_changed(&window);
             Ok(Value::Null)

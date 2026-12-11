@@ -168,14 +168,18 @@ impl Adb {
         tokio::time::timeout(Duration::from_secs(30), read).await.map_err(|_| AdbError("connection timed out".into()))?
     }
 
-    /// Offers every small file in the release's account directories; returns
-    /// whether the game's folder exists on the phone.
-    /// The newest `DeviceLogs/YYYYMMDD.log` in any installed release.
-    pub async fn latest_log(&self, serial: &str) -> Result<Option<AdbLog>, AdbError> {
+    /// The newest readable device log containing an eligible player session.
+    pub async fn latest_log(
+        &self, serial: &str, server: Option<&str>, player_id: Option<&str>,
+    ) -> Result<Option<AdbLog>, AdbError> {
         let mut candidates = Vec::new();
-        for release in GameRelease::ALL {
+        let mut error = None;
+        for release in GameRelease::ALL.into_iter().filter(|release| server.is_none_or(|id| release.server() == id)) {
             let root = format!("/sdcard/Android/data/{}/files/DeviceLogs", release.package_id());
-            let listing = self.shell(serial, &format!("ls -1p {}", quote(&root))).await?;
+            let listing = match self.shell(serial, &format!("ls -1p {}", quote(&root))).await {
+                Ok(listing) => listing,
+                Err(failure) => { error = Some(failure); continue; }
+            };
             let mut names: Vec<_> = listing.lines().map(str::trim).filter(|name|
                 name.get(..8).is_some_and(|day| day.bytes().all(|byte| byte.is_ascii_digit()))
                     && name.get(8..) == Some(".log")).collect();
@@ -185,15 +189,19 @@ impl Adb {
         }
         candidates.sort_by(|a, b| b.0.cmp(&a.0));
         for (name, release, root) in candidates {
-            let bytes = self.cat(serial, &format!("{root}/{name}")).await?;
+            let bytes = match self.cat(serial, &format!("{root}/{name}")).await {
+                Ok(bytes) => bytes,
+                Err(failure) => { error = Some(failure); continue; }
+            };
             let text = String::from_utf8_lossy(&bytes).into_owned();
-            if crate::device_log::latest(&text).is_some() {
+            if crate::device_log::latest_for_player(&text, player_id).is_some() {
                 return Ok(Some(AdbLog { release, name, text }));
             }
         }
-        Ok(None)
+        error.map_or(Ok(None), Err)
     }
 
+    /// Offers every small file in a release's account directories.
     pub async fn scan(&self, serial: &str, release: GameRelease, collector: &mut SaveCollector) -> Result<bool, AdbError> {
         let root = format!("/sdcard/Android/data/{}/files", release.package_id());
         let top = self.shell(serial, &format!("ls -1p {}", quote(&root))).await?;

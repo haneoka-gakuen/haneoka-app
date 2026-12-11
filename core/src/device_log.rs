@@ -48,7 +48,12 @@ fn player_id(value: &str) -> bool {
 
 /// The last complete request block with a player identity and credential.
 pub fn latest(log: &str) -> Option<GameLogSession> {
-    sessions(log).pop()
+    latest_for_player(log, None)
+}
+
+/// Restricts the search to the selected account when its game player ID is known.
+pub fn latest_for_player(log: &str, player_id: Option<&str>) -> Option<GameLogSession> {
+    sessions(log).into_iter().rfind(|session| player_id.is_none_or(|id| session.player_id == id))
 }
 
 /// Collects the newest complete block for each account appearing in a log.

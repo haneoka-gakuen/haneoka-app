@@ -267,6 +267,19 @@
         }
       };
 
+      const readyToReadWithShizuku = async () => {
+        const { status } = await call("deviceStatus");
+        if (status === "notRunning") {
+          if (!(await call("openShizuku")).opened) snackbar(t("shizukuNotRunning"));
+          return false;
+        }
+        if (status === "unsupported") snackbar(t("shizukuUnsupported"));
+        if (status !== "needsPermission") return status === "ready";
+        if ((await call("shizukuRequest")).granted) return true;
+        snackbar(t("shizukuPermission"));
+        return false;
+      };
+
       /** After a read: back to the save being updated, the one save found, or the list. */
       const done = (result) => {
         if (!result) return;
@@ -314,24 +327,13 @@
           case "game-log-files":
             return run(async () => {
               const source = target.dataset.action === "game-log-files" ? "files" : platform === "android" ? "shizuku" : "adb";
+              if (source === "shizuku" && !await readyToReadWithShizuku()) return;
               const result = await call("gameLogImport", { source });
               if (result?.key) done({ keys: [result.key] });
             });
           case "shizuku":
             return run(async () => {
-              let current = (await call("deviceStatus")).status;
-              if (current === "notRunning") {
-                await call("openShizuku");
-                return;
-              }
-              if (current === "needsPermission") {
-                if (!(await call("shizukuRequest")).granted) {
-                  snackbar(t("shizukuPermission"));
-                  return;
-                }
-                current = "ready";
-              }
-              if (current === "ready") done(await call("shizukuRead"));
+              if (await readyToReadWithShizuku()) done(await call("shizukuRead"));
             });
           case "grant":
             return run(async () => done(await call("gameFolder", { release })));

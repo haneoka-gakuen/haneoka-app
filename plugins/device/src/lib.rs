@@ -67,8 +67,8 @@ impl<R: Runtime> Device<R> {
         self.call("shizukuRead", json!({ "packageId": package_id })).await
     }
 
-    pub async fn shizuku_read_log(&self, package_id: &str) -> Result<Value, String> {
-        self.call("shizukuReadLog", json!({ "packageId": package_id })).await
+    pub async fn shizuku_read_log(&self, package_id: &str, before: Option<&str>) -> Result<Value, String> {
+        self.call("shizukuReadLog", json!({ "packageId": package_id, "before": before })).await
     }
 
     pub async fn folder_read(&self, uri: &str) -> Result<Batch, String> {

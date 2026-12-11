@@ -39,6 +39,8 @@ pub struct AppState {
     pub log_session: Mutex<Option<haneoka_core::game::Session>>,
     /// Recent sessions from imported files, by game player ID. Never persisted.
     pub imported_log_sessions: Mutex<std::collections::HashMap<String, haneoka_core::game::Session>>,
+    /// Sessions confirmed by the game server, by local save key.
+    pub verified_log_sessions: Mutex<std::collections::HashMap<String, haneoka_core::game::Session>>,
     /// The web view's loopback route and its port; `None` when it could not start.
     pub route: haneoka_core::direct::Router,
     pub route_port: Option<u16>,
@@ -390,6 +392,7 @@ pub fn run() {
                 save_import_reads: tokio::sync::Mutex::new(()),
                 log_session: Mutex::new(None),
                 imported_log_sessions: Mutex::new(std::collections::HashMap::new()),
+                verified_log_sessions: Mutex::new(std::collections::HashMap::new()),
                 #[cfg(desktop)]
                 resources: paths.resource_dir().ok(),
             });

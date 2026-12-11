@@ -48,6 +48,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 @InvokeArg
 class PackageArgs {
     lateinit var packageId: String
+    var before: String? = null
 }
 
 @InvokeArg
@@ -240,10 +241,13 @@ class DevicePlugin(private val activity: Activity) : Plugin(activity) {
                 ?.lines()
                 ?.map(String::trim)
                 ?.filter { LOG.matches(it) }
+                ?.filter { name -> args.before?.let { name < it } ?: true }
                 ?.maxOrNull()
                 ?: return@background JSObject()
-            val bytes = readBytes("cat", "$root/$name") ?: return@background JSObject()
-            JSObject().put("name", name).put("text", String(bytes, Charsets.UTF_8))
+            val result = JSObject().put("name", name)
+            runCatching { readBytes("cat", "$root/$name") }.getOrNull()
+                ?.let { result.put("text", String(it, Charsets.UTF_8)) }
+            result
         }
     }
 

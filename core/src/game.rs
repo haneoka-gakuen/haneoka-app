@@ -61,7 +61,7 @@ impl Region {
 }
 
 /// The in-memory player session a device log supplies.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Session {
     player_id: String,
     credential: String,
@@ -72,6 +72,10 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn player_id(&self) -> &str {
+        &self.player_id
+    }
+
     fn metadata(&self) -> Vec<(&'static str, String)> {
         let mut out = vec![("x-player-id", self.player_id.clone()), ("x-player-credential", self.credential.clone())];
         if let Some(device) = &self.device_id {
@@ -99,10 +103,6 @@ impl Session {
             client_version: String::new(),
             ios: save.source.starts_with("AppDomain-").then_some(true),
         })
-    }
-
-    pub fn uses_same_credentials(&self, other: &Self) -> bool {
-        self.player_id == other.player_id && self.credential == other.credential && self.device_id == other.device_id
     }
 
     pub fn from_log(log: &crate::device_log::GameLogSession) -> Self {
@@ -799,6 +799,10 @@ fn decode_player(player: &[u8]) -> Result<Map<String, Value>, FormatError> {
             continue;
         }
         let Field::Bytes(value) = field else { continue };
+        if number == 24 {
+            out.insert("_missionCounters".into(), Value::Array(mission_counters(value)?));
+            continue;
+        }
         if number == 1 {
             records += 1;
             if records > 10000 {
@@ -935,8 +939,7 @@ fn ids(rows: Option<&Value>) -> std::collections::HashSet<String> {
         .unwrap_or_default()
 }
 
-/// GetPlayerDataResponse.playerData (1) → PlayerData.playerMissionData (24)
-/// → PlayerMissionData.missionCounters (1).
+/// Reads song counters for older saves that lack the mission data.
 pub async fn read_mission_counters(
     save: &GameSave,
     session: &Session,
@@ -944,31 +947,34 @@ pub async fn read_mission_counters(
     proxy: Option<&Proxy>,
 ) -> Result<Vec<Value>, GameError> {
     let bytes = read_player_data_in(session, region, proxy).await?;
-    require_save_profile(player_data(&bytes)?, save)?;
+    let data = player_data(&bytes)?;
+    require_save_profile(data, save)?;
+    let mut player = Reader::new(data);
+    while let Some((field, value)) = player.next()? {
+        if let (24, Field::Bytes(missions)) = (field, value) {
+            return Ok(mission_counters(missions)?);
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn mission_counters(missions: &[u8]) -> Result<Vec<Value>, FormatError> {
     let mut counters = Vec::new();
-    let mut response = Reader::new(&bytes);
-    while let Some((field, value)) = response.next()? {
-        let (1, Field::Bytes(player)) = (field, value) else { continue };
-        let mut player = Reader::new(player);
-        while let Some((field, value)) = player.next()? {
-            let (24, Field::Bytes(missions)) = (field, value) else { continue };
-            let mut missions = Reader::new(missions);
-            while let Some((field, value)) = missions.next()? {
-                let (1, Field::Bytes(counter)) = (field, value) else { continue };
-                let mut values = [0; 4];
-                let mut counter = Reader::new(counter);
-                while let Some((field, value)) = counter.next()? {
-                    if let (1..=4, Field::Varint(value)) = (field, value) {
-                        values[field as usize - 1] = value;
-                    }
-                }
-                let [kind, song, difficulty, count] = values;
-                if matches!(kind, 76 | 77 | 78 | 81 | 102 | 108 | 137 | 144 | 145 | 146)
-                    && count <= i64::MAX as u64
-                {
-                    counters.push(json!({ "missionType": kind, "param1": song, "param2": difficulty, "progress": count.to_string() }));
-                }
+    let mut missions = Reader::new(missions);
+    while let Some((field, value)) = missions.next()? {
+        let (1, Field::Bytes(counter)) = (field, value) else { continue };
+        let mut values = [0; 4];
+        let mut counter = Reader::new(counter);
+        while let Some((field, value)) = counter.next()? {
+            if let (1..=4, Field::Varint(value)) = (field, value) {
+                values[field as usize - 1] = value;
             }
+        }
+        let [kind, song, difficulty, count] = values;
+        if matches!(kind, 76 | 77 | 78 | 81 | 102 | 108 | 137 | 144 | 145 | 146)
+            && count <= i64::MAX as u64
+        {
+            counters.push(json!({ "missionType": kind, "param1": song, "param2": difficulty, "progress": count.to_string() }));
         }
     }
     Ok(counters)
@@ -1006,14 +1012,12 @@ pub async fn refresh(
     for (key, value) in fresh {
         next.insert(key, value);
     }
-    if updated.name.is_none() {
-        updated.name = next.get("_name").and_then(Value::as_str).map(str::to_owned);
+    if let Some(name) = next.get("_name").and_then(Value::as_str).filter(|name| !name.is_empty()) {
+        updated.name = Some(name.to_owned());
     }
     cache.insert("_player".into(), Value::Object(next));
     if let Ok(Some(points)) = tgw_points(observed) {
         cache.insert(TGW_POINTS_KEY.into(), json!(points));
-    } else {
-        cache.remove(TGW_POINTS_KEY);
     }
     updated.documents.insert(
         DocumentKind::Cache,
